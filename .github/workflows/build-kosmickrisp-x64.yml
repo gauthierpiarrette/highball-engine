@@ -105,14 +105,16 @@ jobs:
           # x86_64 assembly for unknown device functions (it looks for an arm64 assembler otherwise, and drops them).
           cmake -G Ninja -S src/Vulkan-Loader -B kk/loader -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
             -DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-            -DVULKAN_HEADERS_INSTALL_DIR="$PWD/kk/headers-install" -DBUILD_TESTS=OFF > kk/loader-setup.log
+            -DVULKAN_HEADERS_INSTALL_DIR="$PWD/kk/headers-install" -DBUILD_TESTS=OFF > kk/loader-setup.log 2>&1
           if grep -q 'Could not find working' kk/loader-setup.log; then cat kk/loader-setup.log; exit 1; fi
           ninja -C kk/loader > kk/loader-build.log || { tail -40 kk/loader-build.log; exit 1; }
       - name: package
+        env:
+          REF_NOTE: ${{ github.event.inputs.ref_note || 'push' }}
         run: |
           set -euo pipefail
           stamp=$(date -u +%Y%m%dT%H%M%SZ)
-          note="${{ github.event.inputs.ref_note || 'push' }}"
+          note="$REF_NOTE"
           name="kosmickrisp-x64-${stamp}-${note}"
           DRIVER=out/renderers/kosmickrisp/libvulkan_kosmickrisp.dylib
           LOADER=out/lib/libMoltenVK.dylib
