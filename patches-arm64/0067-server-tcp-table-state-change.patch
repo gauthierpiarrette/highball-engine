@@ -1,0 +1,44 @@
+server: do not assert when TCP sockets change state during a table query
+
+get_tcp_connections counts the matching sockets, sizes the reply, and walks
+them again to fill it. A socket's state comes from the host kernel
+(TCP_CONNECTION_INFO), so with a state filter more or fewer sockets can match
+the second time. One more, and enum_tcp_connections hits assert(info->count)
+and wineserver exits, taking the whole prefix with it:
+
+  Assertion failed: (info->count), function enum_tcp_connections, file sock.c
+
+Seen at Steam start on an M5 Max (2026-11-25, two of three launches).
+
+Leave out the sockets there is no room for. When fewer match the second time,
+report only the filled entries and clear the rest of the reply, which would
+otherwise reach the client uninitialized.
+
+Upstream: not sent.
+
+diff --git a/server/sock.c b/server/sock.c
+index caa32a3..5b07ecc 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -4269,7 +4269,10 @@ static int enum_tcp_connections( struct process *process, struct object *obj, vo
+         return 0;
+     }
+ 
+-    assert( info->count );
++    /* Highball: a socket can change state between the counting pass and this one, so more
++     * sockets can match now than there is room for; the extra ones are left out */
++    if (!info->count)
++        return 0;
+     conn = info->conn++;
+     memset( conn, 0, sizeof(*conn) );
+ 
+@@ -4323,6 +4326,9 @@ DECL_HANDLER(get_tcp_connections)
+     {
+         info.conn = conn;
+         enum_handles_of_type( &sock_ops, enum_tcp_connections, &info );
++        /* fewer can match as well: report only the entries that were filled in */
++        reply->count -= info.count;
++        memset( info.conn, 0, info.count * sizeof(*conn) );
+     }
+ }
+ 
