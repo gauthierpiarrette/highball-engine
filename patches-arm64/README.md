@@ -2,8 +2,8 @@
 
 Applied in lexical order on top of upstream Wine 11.18 (`inputs-arm64.json`) by `build-arm64.yml`. FEX runs the
 x86-64 and x86 code ([`fex/`](../fex/)), vkd3d-proton and DXVK draw Direct3D 12, 11 and 10 through MoltenVK
-([`renderers-arm64/`](../renderers-arm64/), [`moltenvk-arm64/`](../moltenvk-arm64/)). DXMT is not on this line: it
-needs the Mac driver's Metal glue that only CrossOver's tree has (`macdrv_functions`).
+([`renderers-arm64/`](../renderers-arm64/), [`moltenvk-arm64/`](../moltenvk-arm64/)). DXMT is not shipped on this
+line yet: `0066` adds the Mac driver's Metal glue it needs (`macdrv_functions`), the engine does not bundle it.
 
 The numbers do not match the Intel line's. This series started on 2026-10-05, when `patches/` ended at 0016, with
 0003 (the same file as the Intel line's 0003) and its own 0018 and 0019, and later patches took the next free number
@@ -49,6 +49,7 @@ Kinds are explained in the [top-level README](../README.md#patches-at-a-glance).
 | `0063` ntdll-NtWriteVirtualMemory-on-the-current-process-writes-directly | WriteProcessMemory into the process's own memory failed (the server's Mach task port write is refused), so in-process hooks such as the Steam overlay's could not install. | the Steam overlay, in-process hookers | macOS | pairs with 0064 |
 | `0064` gdi32-d3dkmt-set-process-scheduling-priority-class | Steam's client service ended on an unimplemented import, Steam's main loop stalled and the game froze when its overlay opened. | the Steam overlay | general | the Intel line's 0030 |
 | `0065` ntdll-server-msync-on-the-arm64-line | The arm64 line had no msync, so a bottle's msync setting did nothing and every wait went to wineserver; Forza Horizon 6 showed Low Streaming Bandwidth above 200 km/h. | every arm64 bottle in practice (msync is Highball's default sync; WINEMSYNC=1) | macOS | CrossOver 26.3.0's msync (Marc-Aurel Zent, LGPL-2.1 or later, the tarball in `inputs.json`), ported to inproc sync; server protocol 963 |
+| `0066` winemac-macdrv-functions-for-dxmt | winemac.so did not export `macdrv_functions`, so DXMT could not create its Metal view and every swapchain failed. | DXMT on this line | Highball | the table CrossOver's tree exports, written for 11.18; not for WineHQ |
 
 ## Details
 
@@ -463,3 +464,23 @@ note that Steam's web helper hung under msync on Wine 10 did not reproduce here.
 
 Source and licence: msync is CodeWeavers' code (Marc-Aurel Zent) from CrossOver's Wine tree, published under Wine's
 LGPL-2.1 or later in CrossOver 26.3.0's source tarball; the files keep their copyright headers.
+
+### macdrv_functions for DXMT (0066)
+
+DXMT's `winemetal.so` reads the `macdrv_functions` table from `winemac.so` to attach a Metal view to a window. Without
+it a D3D11 program on DXMT ends at swapchain creation with "Failed to create metal view, it seems like your Wine has
+no exported symbols needed by DXMT." `0066` exports the table. `tests/dxmt-metalview/d3d11win.c` (x86-64: a 400x300
+window with a D3D11 swapchain, cleared and presented) on an M5 Max, macOS 27.2, 2026-11-29: a local copy of the
+`arm64-kk-wine11.18-r5` engine (its `ntdll.so` and `wineserver` carry other local changes) with upstream DXMT's builds
+(`faa73e4`, with the rpath below added to `winemetal.so`) got that error with the r5 release's own `winemac.so`; with `winemac.so` built from the pinned tarball, the
+series and `0066` it created the device and swapchain, presented every frame without a failure (770 in 6 s) and the
+window showed the clear colour on screen. The same program built for i686, on DXMT's i386 DLLs, presented 641 frames in
+5 s without a failure. That `winemac.so` came from a reduced configure line, not CI's.
+
+Top-level windows only: the same test with the swapchain on a child window still fails, as it does without the patch,
+and windows of another process are not handled (Steam's web views stay on their current renderer).
+
+The patch is not enough to ship DXMT here. An engine also needs DXMT's `aarch64-unix`/`aarch64-windows` build under
+`renderers/dxmt`, `winemetal.dll` where a prefix gets its placeholder (Wine 11 does not load a builtin that has no file
+in `system32`), and, in this engine layout, an rpath from `winemetal.so` to `engine/lib/wine/aarch64-unix`
+(`@loader_path/../../../../engine/lib/wine/aarch64-unix`) so it finds `winemac.so` and `ntdll.so`.

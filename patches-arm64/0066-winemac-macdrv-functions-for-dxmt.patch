@@ -1,0 +1,143 @@
+winemac.drv: export macdrv_functions, so DXMT can create its Metal view
+
+DXMT's winemetal.so looks up the symbol "macdrv_functions" in winemac.so to
+put a Metal view into a game's window. CrossOver's tree exports that table;
+upstream Wine 11.18 does not, so on this line every DXMT swapchain fails with
+"Failed to create metal view, it seems like your Wine has no exported symbols
+needed by DXMT." (patches-arm64/README.md gives this as the reason DXMT is not
+on the line.)
+
+This exports the table in the layout DXMT reads. Its get_win_data returns a
+struct that starts with the hwnd, the Cocoa window, the Cocoa view and the
+client Cocoa view. This Wine's macdrv_win_data is shaped differently and has a
+client view only while a GL or Vulkan surface presents into the window, so a
+wrapper builds that struct, falls back to the window's content view (new
+macdrv_get_window_content_view), and holds the window data lock until
+release_win_data. Nothing in Wine itself calls the table.
+
+Limits: top-level windows only. A swapchain on a child window fails as it does
+without the patch, and a window of another process is not handled.
+
+Upstream: not sent.
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 33acf81..b31e38c 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -3691,6 +3691,18 @@ void macdrv_release_metal_device(id<MTLDevice> device)
+     return metalView;
+ }
+ 
++/* Highball: the window's content view, for DXMT (window.c, macdrv_functions) */
++WineContentView *macdrv_get_window_content_view(WineWindow *window)
++{
++    __block WineContentView *view;
++
++    OnMainThread(^{
++        view = [window contentView];
++    });
++
++    return view;
++}
++
+ CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view)
+ {
+     __block CAMetalLayer* layer;
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 3d9de04..c868519 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -535,6 +535,7 @@ extern void macdrv_order_cocoa_window(WineWindow *window, WineWindow *prev,
+ extern void macdrv_release_metal_device(id_MTLDevice device);
+ extern WineMetalView *macdrv_view_create_metal_view(WineContentView *view, id_MTLDevice device);
+ extern CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view);
++extern WineContentView *macdrv_get_window_content_view(WineWindow *window);
+ extern void macdrv_view_release_metal_view(WineMetalView *view);
+ extern id_WineMetalSwapChain macdrv_create_view_swapchain(WineContentView *view);
+ extern id_WineMetalSwapChain macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds, CGRect frame);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 60ee7ca..6dbf733 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -2266,3 +2266,81 @@ void init_win_context(void)
+     pthread_mutex_init(&win_data_mutex, &attr);
+     pthread_mutexattr_destroy(&attr);
+ }
++
++
++/***********************************************************************
++ *              macdrv_functions (DXMT)
++ *
++ * Highball: DXMT's winemetal.so looks up "macdrv_functions" to put a Metal
++ * view into a window. The table's layout is CrossOver's. Its get_win_data
++ * returns a struct that starts with the hwnd, the Cocoa window, the Cocoa
++ * view and the client Cocoa view; this Wine's macdrv_win_data is shaped
++ * differently, so the wrapper returns that shape and keeps the real data,
++ * with its lock held, for release_win_data.
++ */
++struct dxmt_win_data
++{
++    HWND              hwnd;
++    WineWindow       *cocoa_window;
++    WineContentView  *cocoa_view;
++    WineContentView  *client_cocoa_view;
++    struct macdrv_win_data *real;
++};
++
++static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
++{
++    struct macdrv_win_data *data = get_win_data(hwnd);
++    struct dxmt_win_data *ret;
++
++    if (!data) return NULL;
++    if (!(ret = malloc(sizeof(*ret))))
++    {
++        release_win_data(data);
++        return NULL;
++    }
++    ret->hwnd = data->hwnd;
++    ret->cocoa_window = data->cocoa_window;
++    /* This Wine has a client view only while a GL or Vulkan surface presents into the
++     * window; DXMT puts its Metal view into the window's content view otherwise. */
++    ret->cocoa_view = data->client_view;
++    if (!ret->cocoa_view && data->cocoa_window)
++        ret->cocoa_view = macdrv_get_window_content_view(data->cocoa_window);
++    ret->client_cocoa_view = ret->cocoa_view;
++    ret->real = data;
++    return ret;
++}
++
++static void dxmt_release_win_data(struct dxmt_win_data *data)
++{
++    if (!data) return;
++    release_win_data(data->real);
++    free(data);
++}
++
++struct macdrv_functions_t
++{
++    void (*macdrv_init_display_devices)(BOOL);
++    struct dxmt_win_data *(*get_win_data)(HWND hwnd);
++    void (*release_win_data)(struct dxmt_win_data *data);
++    WineWindow *(*macdrv_get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
++    id_MTLDevice (*macdrv_create_metal_device)(void);
++    void (*macdrv_release_metal_device)(id_MTLDevice d);
++    WineMetalView *(*macdrv_view_create_metal_view)(WineContentView *v, id_MTLDevice d);
++    CAMetalLayer *(*macdrv_view_get_metal_layer)(WineMetalView *v);
++    void (*macdrv_view_release_metal_view)(WineMetalView *v);
++    void (*on_main_thread)(void *block);
++};
++
++__attribute__((visibility("default"))) struct macdrv_functions_t macdrv_functions =
++{
++    NULL,
++    dxmt_get_win_data,
++    dxmt_release_win_data,
++    macdrv_get_cocoa_window,
++    macdrv_create_metal_device,
++    macdrv_release_metal_device,
++    macdrv_view_create_metal_view,
++    macdrv_view_get_metal_layer,
++    macdrv_view_release_metal_view,
++    NULL,
++};
