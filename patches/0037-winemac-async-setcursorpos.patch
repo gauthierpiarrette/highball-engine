@@ -1,0 +1,97 @@
+winemac: with HB_ASYNC_SETCURSORPOS=1, SetCursorPos doesn't wait for the main thread to warp.
+
+A game that puts the cursor back in the middle on every frame the mouse moves, as Source games
+do, waited in macdrv_set_cursor_position for the main thread each time. Measured on an M1 Pro
+(120 Hz, macOS 27, 2026-12-01): CGWarpMouseCursorPosition itself takes about 0.1 ms, while
+SetCursorPos through Wine 10 r30 took 0.2 to 13.3 ms, often 5 to 8 ms (20 calls, a test program
+moving the cursor one pixel and back). Portal then stays at the display's refresh rate while the
+mouse turns the view, 120 instead of about 250 fps on a 120 Hz MacBook Pro and 60 instead of 120 on
+a 60 Hz display, and runs freely with the arrow keys (highball#796, measured by its reporter and by
+perkolatte). That this wait is the cap is the hypothesis this switch tests.
+
+With the switch the warp is queued with OnMainThreadAsync and the call returns at once. Mouse
+moves already in the queues, or queued before the warp runs, would carry the cursor's place from
+before it, so macdrv_ProcessEvents leaves them unread while a warp is pending and the warp then
+discards them, as it did while the caller waited. win32u answers GetCursorPos from the position it
+recorded for 100 ms after a change, so the caller sees its new position at once. Off by default.
+
+Upstream: not sent.
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 227d68b..495b645 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2816,10 +2816,44 @@ int macdrv_get_cursor_position(CGPoint *pos)
+  * Sets the cursor position without generating events.  Returns zero on
+  * failure, non-zero on success.
+  */
++/* Highball (highball#796): the warps queued on the main thread and not yet done. Read by
++ * macdrv_ProcessEvents, which leaves mouse moves in the queue meanwhile. */
++int macdrv_warps_pending;
++
++static int async_set_cursor_position(void)
++{
++    static int enabled = -1;
++    if (enabled < 0)
++    {
++        const char *value = getenv("HB_ASYNC_SETCURSORPOS");
++        enabled = value && *value == '1';
++    }
++    return enabled;
++}
++
+ int macdrv_set_cursor_position(CGPoint pos)
+ {
+     __block int ret;
+ 
++    /* Highball (highball#796): with HB_ASYNC_SETCURSORPOS=1 the caller doesn't wait for the main
++     * thread to warp. A game that puts the cursor back in the middle on every frame the mouse
++     * moves, as Source games do, waited here each time, 0.2 to 13 ms through Wine on an M1 Pro
++     * against about 0.1 ms for the warp itself, and its frame rate stayed near the display's
++     * refresh while the mouse moved. Mouse moves already queued, or queued before the warp runs,
++     * stay unread until then (macdrv_ProcessEvents), and the warp discards them, as it did
++     * while the caller waited. win32u answers GetCursorPos from the position it recorded for
++     * 100 ms after a change, so the caller sees its new position at once. */
++    if (async_set_cursor_position())
++    {
++        CGPoint target = cgpoint_mac_from_win(pos);
++        __atomic_add_fetch(&macdrv_warps_pending, 1, __ATOMIC_SEQ_CST);
++        OnMainThreadAsync(^{
++            [[WineApplicationController sharedController] setCursorPosition:target];
++            __atomic_sub_fetch(&macdrv_warps_pending, 1, __ATOMIC_SEQ_CST);
++        });
++        return 1;
++    }
++
+     OnMainThread(^{
+         ret = [[WineApplicationController sharedController] setCursorPosition:cgpoint_mac_from_win(pos)];
+     });
+diff --git a/dlls/winemac.drv/event.c b/dlls/winemac.drv/event.c
+index d9ae30b..308fe96 100644
+--- a/dlls/winemac.drv/event.c
++++ b/dlls/winemac.drv/event.c
+@@ -526,6 +526,12 @@ BOOL macdrv_ProcessEvents(DWORD mask)
+         data->current_event->type != WINDOW_DRAG_BEGIN)
+         event_mask = 0;  /* don't process nested events */
+ 
++    /* Highball (highball#796): a SetCursorPos warp is still queued on the main thread. A mouse
++     * move read now would carry the cursor's place from before it, so leave the moves where they
++     * are, and the warp discards them. */
++    if (__atomic_load_n(&macdrv_warps_pending, __ATOMIC_SEQ_CST))
++        event_mask &= ~(event_mask_for_type(MOUSE_MOVED_RELATIVE) | event_mask_for_type(MOUSE_MOVED_ABSOLUTE));
++
+     while (macdrv_copy_event_from_queue(data->queue, event_mask, &event))
+     {
+         count++;
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 477efe9..ee689a9 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -234,6 +234,7 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
+ extern void macdrv_set_cursor(CFStringRef name, CFArrayRef frames);
+ extern int macdrv_get_cursor_position(CGPoint *pos);
+ extern int macdrv_set_cursor_position(CGPoint pos);
++extern int macdrv_warps_pending;
+ extern int macdrv_clip_cursor(CGRect rect);
+ 
+ 
