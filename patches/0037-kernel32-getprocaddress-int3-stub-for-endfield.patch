@@ -1,0 +1,69 @@
+kernel32: GetProcAddress returns an int3 stub for KiUserApcDispatcher and KiUserCallbackDispatcher in Endfield.exe.
+
+EndfieldBase.dll (Tencent's TenProtect "tpshell" protector, which runs before ACE) looks these two
+ntdll dispatchers up. dw-proton's original patch is marked "workaround for tpshell"; FineWine's
+analysis is that Wine's dispatchers differ from Windows' in address and prologue, and returning a
+bare int3 gives the protector the breakpoint it expects to catch in its own handler.
+
+Scope: only a process whose image name is Endfield.exe (needs_int3_hack(), cached per process),
+x86_64 builds only. Every other program is unchanged.
+
+From: Ziia Shi (mkrsym1) and NelloKudo (dw-proton), via stoicswe/Endfield_FineWine at f8f7f23b (patches/x64)/stage2-dwproton/misc 0009, 0010.
+Upstream: a HACK, not for WineHQ.
+Tested with 0036 to 0042 together on 2026-12-12: Arknights: Endfield (Epic, game 1.7.2,
+GRYPHLINK 1.6.0) on an M5 Pro, macOS 27.2, Highball 0.10.31, DXMT, msync. See patches/README.md.
+
+diff --git a/dlls/kernel32/module.c b/dlls/kernel32/module.c
+index ed15e57..d5e81c4 100644
+--- a/dlls/kernel32/module.c
++++ b/dlls/kernel32/module.c
+@@ -262,6 +262,34 @@ BOOL WINAPI GetBinaryTypeA( LPCSTR lpApplicationName, LPDWORD lpBinaryType )
+     return GetBinaryTypeW(NtCurrentTeb()->StaticUnicodeString.Buffer, lpBinaryType);
+ }
+ 
++#ifdef __x86_64__
++static BOOL needs_int3_hack(void)
++{
++    static volatile char cache = -1;
++    BOOL ret = cache;
++    if (ret == -1)
++    {
++        const WCHAR *p, *name = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
++        if ((p = wcsrchr(name, '/')))
++            name = p + 1;
++        if ((p = wcsrchr(name, '\\')))
++            name = p + 1;
++        
++        ret = (!wcsicmp(name, L"Endfield.exe"));
++        cache = ret;
++    }
++    return ret;
++}
++
++static void __attribute__((naked)) int3_stub( void )
++{
++    asm("int3\t\n"
++        "int3\t\n"
++        "int3\t\n"
++        "int3\t\n");
++}
++#endif
++
+ /***********************************************************************
+  *           GetProcAddress   		(KERNEL32.@)
+  *
+@@ -285,6 +313,14 @@ FARPROC get_proc_address( HMODULE hModule, LPCSTR function )
+     {
+         ANSI_STRING     str;
+ 
++#ifdef __x86_64__
++        if (needs_int3_hack() && (strcmp( function, "KiUserApcDispatcher" ) == 0 || strcmp( function, "KiUserCallbackDispatcher" ) == 0))
++        {
++            FIXME( "HACK: returning int3 stub instead of %s\n", function );
++            return (FARPROC)&int3_stub;
++        }
++#endif
++
+         RtlInitAnsiString( &str, function );
+         if (!set_ntstatus( LdrGetProcedureAddress( hModule, &str, 0, (void**)&fp ))) return NULL;
+     }
