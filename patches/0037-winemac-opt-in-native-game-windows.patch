@@ -1,0 +1,267 @@
+Offer an AppKit fullscreen Space for a game's ordinary decorated window
+
+Read NativeGameWindow from the game's AppDefaults Mac Driver key. The y
+mode enables fullscreen and free also releases the cursor in windowed
+mode. Client-drawn, popup, child, owned, shaped, tool, layered, inactive
+and Win32 fullscreen windows keep Wine's usual policy.
+
+The AppKit fullscreen button needs a resizable style mask. Keep the
+original Win32 resize permission and windowed size constraints. If the
+game did not provide a maximize box or sizing frame, Option-clicking
+the added button does not send a Win32 maximize request.
+
+Verified on the pinned Intel CrossOver 26.3 source with the full series
+applied without fuzz. Built x86_64 winemac.so. Its exports and linked
+libraries match the same-toolchain unpatched module. tests/native-window
+checks window eligibility, size limits and zoom dispatch without a GUI.
+
+Upstream: not sent.
+
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -110,6 +110,8 @@
+ @property (nonatomic, copy) NSString *explicitAppUserModelID;  /* CW Hack 22310 */
+ 
+ @property (readonly) BOOL clippingCursor;
++
++    - (BOOL) stopClippingCursor;
+ @property (nonatomic) NSTimeInterval lastSetCursorPositionTime;
+ 
+     + (WineApplicationController*) sharedController;
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2865,6 +2865,11 @@
+             }
+         }
+ 
++        NSWindow* keyWindow = [NSApp keyWindow];
++        if (clipping && [keyWindow isKindOfClass:[WineWindow class]] &&
++            [(WineWindow*)keyWindow usesFreeWindowedCursor])
++            clipping = FALSE;
++
+         if (clipping)
+             ret = [controller startClippingCursor:rect];
+         else
+--- a/dlls/winemac.drv/cocoa_window.h
++++ b/dlls/winemac.drv/cocoa_window.h
+@@ -32,6 +32,8 @@
+     BOOL preventsAppActivation;
+     BOOL floating;
+     BOOL resizable;
++    BOOL nativeGameWindow;
++    BOOL fullscreenButtonOnly;
+     BOOL maximized;
+     BOOL fullscreen;
+     BOOL pendingMinimize;
+@@ -109,6 +111,7 @@
+     - (WineWindow*) ancestorWineWindow;
+ 
+     - (void) updateForCursorClipping;
++    - (BOOL) usesFreeWindowedCursor;
+ 
+     - (void) setRetinaMode:(BOOL)mode;
+ 
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -77,7 +77,10 @@
+         style_mask = NSWindowStyleMaskTitled;
+         if (wf->close_button) style_mask |= NSWindowStyleMaskClosable;
+         if (wf->minimize_button) style_mask |= NSWindowStyleMaskMiniaturizable;
+-        if (wf->resizable || wf->maximize_button) style_mask |= NSWindowStyleMaskResizable;
++        /* AppKit requires this mask for a fullscreen Space. Keep wf->resizable
++         * unchanged so preventResizing still pins a fixed-size game's window. */
++        if (wf->resizable || wf->maximize_button || wf->native_game_window)
++            style_mask |= NSWindowStyleMaskResizable;
+         if (wf->utility) style_mask |= NSWindowStyleMaskUtilityWindow;
+     }
+     else style_mask = NSWindowStyleMaskBorderless;
+@@ -1197,6 +1200,8 @@
+         window->savedContentMinSize = NSZeroSize;
+         window->savedContentMaxSize = NSMakeSize(FLT_MAX, FLT_MAX);
+         window->resizable = wf->resizable;
++        window->nativeGameWindow = wf->native_game_window;
++        window->fullscreenButtonOnly = wf->native_game_window && !wf->resizable && !wf->maximize_button;
+         window->_lastDisplayTime = [[NSDate distantPast] timeIntervalSinceReferenceDate];
+ 
+         [window registerForDraggedTypes:@[(NSString*)kUTTypeData, (NSString*)kUTTypeContent]];
+@@ -1259,7 +1264,8 @@
+     - (BOOL) preventResizing
+     {
+         BOOL preventForClipping = cursor_clipping_locks_windows && [[WineApplicationController sharedController] clippingCursor];
+-        return ([self styleMask] & NSWindowStyleMaskResizable) && (disabled || !resizable || preventForClipping);
++        BOOL gameSpace = nativeGameWindow && (enteringFullScreen || ([self styleMask] & NSWindowStyleMaskFullScreen));
++        return ([self styleMask] & NSWindowStyleMaskResizable) && (disabled || (!resizable && !gameSpace) || preventForClipping);
+     }
+ 
+     - (BOOL) allowsMovingWithMaximized:(BOOL)inMaximized
+@@ -1333,7 +1339,11 @@
+                                              NSWindowStyleMaskResizable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskBorderless |
+                                              NSWindowStyleMaskNonactivatingPanel;
+         NSUInteger currentStyle = [self styleMask];
++        /* Wine also sees a monitor-sized window while AppKit is moving it into
++         * a Space. Keep its fullscreen control until the native transition ends. */
++        BOOL keepGameSpace = nativeGameWindow && wf->title_bar && (enteringFullScreen || (currentStyle & NSWindowStyleMaskFullScreen));
+         NSUInteger newStyle = style_mask_for_features(wf) | (currentStyle & ~usedStyles);
++        if (keepGameSpace) newStyle |= NSWindowStyleMaskResizable;
+ 
+         self.preventsAppActivation = wf->prevents_app_activation;
+ 
+@@ -1376,6 +1386,8 @@
+         }
+ 
+         resizable = wf->resizable;
++        nativeGameWindow = wf->native_game_window || keepGameSpace;
++        fullscreenButtonOnly = nativeGameWindow && !wf->resizable && !wf->maximize_button;
+         [self adjustFeaturesForState];
+         [self setHasShadow:wf->shadow];
+     }
+@@ -2365,6 +2377,12 @@
+         macdrv_release_event(event);
+     }
+ 
++    - (BOOL) usesFreeWindowedCursor
++    {
++        return nativeGameWindow && native_game_window_free_cursor && !fullscreen &&
++               !enteringFullScreen && !([self styleMask] & NSWindowStyleMaskFullScreen);
++    }
++
+     - (void) updateForCursorClipping
+     {
+         [self adjustFeaturesForState];
+@@ -3250,6 +3268,9 @@
+         exitingFullScreen = FALSE;
+         [self setFrameAndWineFrame:nonFullscreenFrame];
+         [self windowDidResize:nil];
++        if (nativeGameWindow) [self adjustFeaturesForState];
++        if ([self usesFreeWindowedCursor])
++            [[WineApplicationController sharedController] stopClippingCursor];
+         if (pendingOrderOut)
+             [self doOrderOut];
+     }
+@@ -3258,6 +3279,7 @@
+     {
+         enteringFullScreen = FALSE;
+         enteredFullScreenTime = 0;
++        if (nativeGameWindow) [self adjustFeaturesForState];
+         if (pendingOrderOut)
+             [self doOrderOut];
+     }
+@@ -3346,6 +3368,9 @@
+ 
+     - (BOOL) windowShouldZoom:(NSWindow*)window toFrame:(NSRect)newFrame
+     {
++        /* The added button is for a Space. Option-click must not send a
++         * maximize request to a game without a Win32 maximize box. */
++        if (fullscreenButtonOnly) return NO;
+         if (maximized)
+         {
+             macdrv_event* event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
+@@ -3387,6 +3412,7 @@
+     {
+         enteringFullScreen = TRUE;
+         nonFullscreenFrame = self.wine_fractionalFrame;
++        if (nativeGameWindow) [self adjustFeaturesForState];
+     }
+ 
+     - (void) windowWillExitFullScreen:(NSNotification*)notification
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -141,6 +141,8 @@
+ extern bool allow_immovable_windows;
+ extern bool use_confinement_cursor_clipping;
+ extern bool cursor_clipping_locks_windows;
++extern bool native_game_window;
++extern bool native_game_window_free_cursor;
+ extern bool use_precise_scrolling;
+ extern int gl_surface_mode;
+ extern CFDictionaryRef localized_strings;
+@@ -509,6 +511,7 @@
+     unsigned int    utility:1;
+     unsigned int    shadow:1;
+     unsigned int    prevents_app_activation:1;
++    unsigned int    native_game_window:1;
+ };
+ 
+ struct macdrv_window_state {
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -57,6 +57,8 @@
+ bool allow_immovable_windows = true;
+ bool use_confinement_cursor_clipping = true;
+ bool cursor_clipping_locks_windows = true;
++bool native_game_window;
++bool native_game_window_free_cursor;
+ bool use_precise_scrolling = true;
+ int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
+ bool retina_enabled = false;
+@@ -373,6 +375,13 @@
+     if (!get_config_key(hkey, appkey, "UseConfinementCursorClipping", buffer, sizeof(buffer)))
+         use_confinement_cursor_clipping = IS_OPTION_TRUE(buffer[0]);
+ 
++    if (!get_config_key(0, appkey, "NativeGameWindow", buffer, sizeof(buffer)))
++    {
++        static const WCHAR freeW[] = {'f','r','e','e',0};
++        native_game_window_free_cursor = !wcsicmp(buffer, freeW);
++        native_game_window = IS_OPTION_TRUE(buffer[0]) || native_game_window_free_cursor;
++    }
++
+     if (!get_config_key(hkey, appkey, "CursorClippingLocksWindows", buffer, sizeof(buffer)))
+         cursor_clipping_locks_windows = IS_OPTION_TRUE(buffer[0]);
+ 
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -135,6 +135,7 @@
+ static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win_data *data, DWORD style, DWORD ex_style)
+ {
+     struct macdrv_window_features wf = {0};
++    const DWORD game_frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+ 
+     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
+     if (EqualRect(&data->rects.window, &data->rects.visible) &&
+@@ -147,7 +148,13 @@
+         return wf;
+     }
+ 
+-    return get_window_features_for_style(style, ex_style, data->shaped);
++    wf = get_window_features_for_style(style, ex_style, data->shaped);
++    if (native_game_window && !data->fullscreen && wf.title_bar && !EqualRect(&data->rects.window, &data->rects.client) &&
++        (style & (game_frame | WS_POPUP | WS_CHILD)) == game_frame &&
++        !(ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_DLGMODALFRAME)) &&
++        !NtUserGetWindowRelative(data->hwnd, GW_OWNER))
++        wf.native_game_window = TRUE;
++    return wf;
+ }
+ 
+ 
+@@ -2123,7 +2130,7 @@
+ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                              const struct window_rects *new_rects, struct window_surface *surface)
+ {
+-    BOOL fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
++    BOOL fullscreen = swp_flags & WINE_SWP_FULLSCREEN, was_fullscreen;
+     struct macdrv_thread_data *thread_data;
+     struct macdrv_win_data *data;
+     unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+@@ -2169,6 +2176,9 @@
+         if ((swp_flags & SWP_HIDEWINDOW) && !(new_style & WS_VISIBLE))
+             hide_window(data);
+     }
++
++    was_fullscreen = data->fullscreen;
++    data->fullscreen = fullscreen;
+ 
+     /* check if we are currently processing an event relevant to this window */
+     if (!thread_data || !thread_data->current_event ||
+@@ -2199,11 +2209,10 @@
+      * content view's new bounds rather than the ones it is about to leave */
+     update_remote_layer_frames(data);
+ 
+-    if (fullscreen || fullscreen != data->fullscreen)
++    if (fullscreen || fullscreen != was_fullscreen)
+     {
+         CGRect rect = (fullscreen && !EqualRect(&data->rects.window, &data->rects.visible)) ? cgrect_from_rect(data->rects.window) : CGRectZero;
+         macdrv_set_window_mask(data->cocoa_window, rect);
+-        data->fullscreen = fullscreen;
+     }
+ 
+     release_win_data(data);
