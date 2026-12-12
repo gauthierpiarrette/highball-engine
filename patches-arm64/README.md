@@ -2,8 +2,8 @@
 
 Applied in lexical order on top of upstream Wine 11.18 (`inputs-arm64.json`) by `build-arm64.yml`. FEX runs the
 x86-64 and x86 code ([`fex/`](../fex/)), vkd3d-proton and DXVK draw Direct3D 12, 11 and 10 through MoltenVK
-([`renderers-arm64/`](../renderers-arm64/), [`moltenvk-arm64/`](../moltenvk-arm64/)). DXMT is not on this line: it
-needs the Mac driver's Metal glue that only CrossOver's tree has (`macdrv_functions`).
+([`renderers-arm64/`](../renderers-arm64/), [`moltenvk-arm64/`](../moltenvk-arm64/)). DXMT is not shipped on this
+line yet: `0066` adds the Mac driver's Metal glue it needs (`macdrv_functions`), the engine does not bundle it.
 
 The numbers do not match the Intel line's. This series started on 2026-10-05, when `patches/` ended at 0016, with
 0003 (the same file as the Intel line's 0003) and its own 0018 and 0019, and later patches took the next free number
@@ -42,6 +42,15 @@ Kinds are explained in the [top-level README](../README.md#patches-at-a-glance).
 | `0041` ntdll-arm64ec-the-x64-state-on-an-unhandled-exception | A crash log named the instruction but not the x64 registers. | Microsoft Flight Simulator 2024 | diagnostics | |
 | `0042` ntdll-arm64ec-rtliseccode-above-the-user-address-space | A thread could fault in a loop until its stack ran out. | Microsoft Flight Simulator 2024 | general | |
 | `0043` ntdll-arm64ec-a-program-sees-its-own-page-protection | Programs saw the emulator's page protection, so restoring it made their own pages fault. | Microsoft Flight Simulator 2024, copy protections | x86-64 fidelity | pairs with FEX 0022 |
+| `0058` ntdll-arm64ec-system-calls-write-into-the-emulators-write-trap | A system call that wrote into a page holding code that already ran failed with an access violation, where Windows writes. | Football Manager 27 | x86-64 fidelity | needs FEX's `BTCpu64NotifyMemoryDirty`; uses `0043`, test in `tests/x64-fidelity/syscallwrite` |
+| `0059` ntdll-dualstack-ipv4-options | Online sessions never started: macOS refuses IPv4 options on a dual-stack UDP socket, so the game closed its socket. | Forza Horizon 6 (online) | macOS | not sent; the Intel line's 0034, same change as MacGameFix#73 |
+| `0060` ws2_32-sio-udp-netreset-from-upstream | `SIO_UDP_NETRESET` failed with 10045, set by the same game socket right before matchmaking. | Forza Horizon 6 (online) | general | backport of Wine 19d5fbd382 (in 11.19); the Intel line's 0035 |
+| `0061` winhttp-websocket-owns-its-connection | WebSocket threads spun on WSAEWOULDBLOCK, about 15,000 receives a second each. | every winhttp WebSocket user (Forza Horizon 6 online services) | general | MetalHorizon launcher's 0002 (alexandreunitypro), ported to 11.18; licence for LGPL asked of its author |
+| `0062` ntdll-wait-on-address-wake-fast-path-and-yielding-spinlock | Forza Horizon 6's job threads spent most of their time spinning on a futex bucket's spinlock in RtlWakeAddressSingle, taken even with nobody waiting. | programs that wake by address from many threads (Forza Horizon 6) | performance | not sent |
+| `0063` ntdll-NtWriteVirtualMemory-on-the-current-process-writes-directly | WriteProcessMemory into the process's own memory failed (the server's Mach task port write is refused), so in-process hooks such as the Steam overlay's could not install. | the Steam overlay, in-process hookers | macOS | pairs with 0064 |
+| `0064` gdi32-d3dkmt-set-process-scheduling-priority-class | Steam's client service ended on an unimplemented import, Steam's main loop stalled and the game froze when its overlay opened. | the Steam overlay | general | the Intel line's 0030 |
+| `0065` ntdll-server-msync-on-the-arm64-line | The arm64 line had no msync, so a bottle's msync setting did nothing and every wait went to wineserver; Forza Horizon 6 showed Low Streaming Bandwidth above 200 km/h. | every arm64 bottle in practice (msync is Highball's default sync; WINEMSYNC=1) | macOS | CrossOver 26.3.0's msync (Marc-Aurel Zent, LGPL-2.1 or later, the tarball in `inputs.json`), ported to inproc sync; server protocol 963 |
+| `0066` winemac-macdrv-functions-for-dxmt | winemac.so did not export `macdrv_functions`, so DXMT could not create its Metal view and every swapchain failed. | DXMT on this line | Highball | the table CrossOver's tree exports, written for 11.18; not for WineHQ |
 
 ## Details
 
@@ -322,6 +331,12 @@ emulator's code buffers MAP_JIT and lets the emulator flip its own thread betwee
 (ThreadHbJitWrite, class 0x7fe of NtSetInformationThread), with no W^X page flips. `HB_DIRECT_CONTINUE=1` continues
 emulated code straight from the syscall instead of through a signal. Both are off unless set.
 
+`0059` and `0060` are the Intel line's `0034` and `0035`: an IPv4 option macOS refuses on a dual-stack socket is set
+as its IPv6 counterpart, and SIO_UDP_NETRESET is accepted (upstream Wine 19d5fbd382, in 11.19, after this line's
+11.18). Forza Horizon 6 sets both kinds on its UDP game socket before matchmaking and closed the socket when they
+failed, so online play never started on this line either (arm64-kk-wine11.18-r4, M5 Pro, macOS 27.3 beta,
+2026-11-14). The test program (`tests/dualstack-udp`), built for arm64, fails 12 of 26 checks on r4 and none with both patches.
+
 ### Forza Horizon 6
 
 `0044` to `0052` with FEX `0024` to `0033`, vkd3d-proton `0008` to `0010` and KosmicKrisp (`kosmickrisp-arm64/`) play Forza
@@ -330,3 +345,156 @@ roam and normal exit, many sessions between 2026-10-29 and 2026-10-31. The stall
 protection is gone, and at 1080p, Very Low, FSR Quality and a cap of 30 the panel showed 8995 of 8997 frames at an even
 2 vsyncs. These patches apply to every game on an engine built with them, so the line that ships them is separate
 from the one Microsoft Flight Simulator 2024 pins until a flight has run on them.
+
+### System call writes into the emulator's write trap (0058)
+
+FEX makes a read-write-execute page that holds translated code read-execute, so that a write into it faults into
+its tracking of self-modifying code. A system call that wrote into such a page for the program faulted on the Unix
+side and returned STATUS_ACCESS_VIOLATION, where the Windows kernel writes: a buffer next to code that ran could not
+take a read, a copy or a query. Football Manager 27's copy protection asks for the SMBIOS table that way and stopped
+the game at "Loading game database".
+
+`0058` marks the pages the emulator traps (ntdll's ARM64EC side asks `GuestProtection` from `0043` for each 4 KB
+page, committed pages only). A write from inside a system call into a marked page takes the steps of a write by
+the program, in FEX's order: the signal handler sends the thread to a user callback that calls
+`BTCpu64NotifyMemoryDirty`, opens the page and calls it again, and then the write runs again. FEX traps the page
+again when it translates code from it again. The callback runs during the call only when the thread holds no Unix
+lock, because FEX calls `NtProtectVirtualMemory` while it holds its own lock for code invalidation. Under a lock
+(`virtual_mutex` in `NtGetWriteWatch` or `NtQueryVirtualMemory`, `dir_mutex` in `NtQueryDirectoryFile`) the page
+opens on the Unix side, and the dispatcher runs the same callback when the call returns. A call without such a
+write runs no callback, but each Unix lock now also calls `pthread_getspecific` for the count (`VirtualQuery`
+in a loop: 0.7% slower than r5). A reply that wineserver writes straight into such a page (`NtQueryObject`, some
+`NtQueryInformationProcess` classes, registry queries) still ends the thread; that is not covered. macOS only.
+
+A first way, FEX's notice after the marked calls only (as `BTCpu64NotifyReadFile` does for `NtReadFile`), passed
+the other checks but let a second thread run old code: its own write into the open page did not reach FEX before
+the call returned (`thread.no-stale-code`, 2 to 73 stale runs of about 52,000 in 4 of 13 runs).
+
+tests/x64-fidelity `syscallwrite` (M5 Pro, macOS 27.2), 39 checks:
+
+| Engine | Result |
+|---|---|
+| Rosetta 2 (CrossOver 26.3) | 39 of 39 |
+| r5, without `0058` | 23 of the first 34, then `lock` hangs |
+| r5 with `0058` | 39 of 39 (10 of 10 runs) |
+
+`VirtualQuery` in a loop: about 1,173,000 calls a second on r5, 1,165,000 with `0058`.
+
+The other x64-fidelity tests give the same results with and without `0058`.
+
+Games on r5 with `0058` (M5 Pro, macOS 27.2, 2026-11-16):
+
+- Football Manager 27 (Game Pass): past "Loading game database", plays, and exits normally. Without `0058` it
+  stops there in 5 of 5 starts.
+- DREDGE: plays as before.
+- Forza Horizon 6 (Game Pass), with the arm64 route of Highball's recipe, at 2560x1440, the Medium preset and
+  V-Sync off, the game's benchmark, measured on the previous version of `0058` (which also called
+  `BTCpu64NotifyMemoryDirty` after every `VirtualQuery`):
+
+| | r5 | r5 with `0058` |
+|---|---|---|
+| Result | 43 fps | 43 fps |
+| CPU Simulation (average, 1% low, 0.1% low) | 113.5, 62.2, 45.5 | 114.5, 68.0, 43.3 |
+| CPU Render | 62.7, 47.6, 39.9 | 62.3, 46.8, 34.4 |
+| GPU | 44.4, 39.2, 37.3 | 44.6, 39.4, 35.6 |
+| GPU limited | 99.8% | 99.8% |
+
+### WebSocket connection (0061)
+
+From the MetalHorizon launcher's Wine patch 0002 (alexandreunitypro, github.com/alexandreunitypro/MetalHorizon-FH6-Mac-Launcher),
+ported to 11.18. Its author gave [permission under LGPL-2.1](https://github.com/alexandreunitypro/MetalHorizon-FH6-Mac-Launcher/issues/20#issuecomment-7043976774)
+in response to a request for LGPL-2.1-or-later. Forza Horizon 6's PlayFab and Xbox real-time
+activity WebSockets spun on WSAEWOULDBLOCK, about 15,000 receives a second per thread: the connection stayed on the
+request after the upgrade, went back to the keep-alive pool and was reused by the next request while the WebSocket
+read from it. The WebSocket now owns its connection, and WinHttpWriteData on the upgraded request returns
+ERROR_WINHTTP_INCORRECT_HANDLE_STATE. The first version's blocking-receive wait in net.c is dropped; with this alone
+an online session logged 141 "recv error 10035" in total (M5 Max, macOS 27.2, 2026-11-19). Microsoft Flight Simulator
+2024 not tried. Numbered after #40's 0059 and 0060, which carry the socket options.
+
+### Wake by address (0062)
+
+A live profile of Forza Horizon 6 on an M5 Max (2026-11-17) had six to eight of its job threads in a five-instruction
+loop of `ntdll.dll` most of the time: `spin_lock` in `RtlWakeAddressSingle`. `RtlWaitOnAddress` and the wakes hash an
+address to one of 256 queues, each guarded by a spinlock that only ever spins, and every wake took it, waiters or not.
+`0062` counts the waiters of a queue (incremented before the value comparison, with full barriers on both sides, so a
+wake either sees the waiter or the waiter sees the new value) and returns from a wake when there are none; the spinlock
+tests before it sets and yields the core after 256 spins, so a preempted holder no longer keeps every other thread
+spinning for its time slice. `tests/x64-fidelity/wakestress.c` (8 consumers, two runs each, M5 Max, macOS 27.2,
+2026-11-19) consumed every item before and after and went from 3.7-4.1 to 7.4-9.9 million items a second with 4 producers,
+from 2.2-2.9 to 11.4-11.6 million with 16 and from 2.4-2.6 to 11.4-11.5 million with 24; a wake with nobody waiting from
+33 to 27 ns.
+One in-game run showed 8.7 ms CPU and 11.0 ms GPU in the overlay with the patch. There is no recorded before value
+or repeat run to establish the roughly 2 ms CPU estimate.
+### WriteProcessMemory on the own process (0063)
+
+Wine writes another process's memory through wineserver, which on macOS writes through the Mach task port. macOS
+refuses the server that port, so WriteProcessMemory failed with ERROR_ACCESS_DENIED even when a process wrote its own
+code. In-process hookers do exactly that: the Steam overlay (GameOverlayRenderer64.dll) logged "WriteProcessMemory()
+call failed trying to overwrite first 5 bytes of function body during hook" for every function and never showed.
+NtWriteVirtualMemory now writes the current process itself with virtual_uninterrupted_write_memory (write access
+checked and write watches updated under the virtual lock, then one memcpy; no probing write into the target), as
+NtReadVirtualMemory already reads it. An x64 test that rewrites the first five bytes of XInputGetState, GetCursorPos,
+CreateDXGIFactory1 and Sleep through WriteProcessMemory got ERROR_ACCESS_DENIED before and succeeds after (M5 Max,
+macOS 27.2, 2026-11-17). The overlay also needs 0064, and its swap chain hooks need DXVK's methods to be detourable
+on ARM64EC, which is a separate change.
+
+The memcpy can fault: with 0019, WRITECOPY image pages stay read-execute on the host until written, and the fault is
+resolved inside the uninterrupted section only because virtual_mutex is recursive and SIGSEGV is not blocked there.
+Pages FEX write-traps while the program sees them writable (0043) are refused by the direct write, so ntdll's ARM64EC
+NtWriteVirtualMemory gives such a page the program's protection back through NtProtectVirtualMemory (the emulator
+drops its translations of it) and writes again. Every program that patches itself through WriteProcessMemory, DRM,
+anti-cheat and mod loaders included, goes from failing to succeeding. `tests/x64-fidelity/wpmtest.c`: 10/2 with the
+unix part alone, 12/0 with both (M5 Max, macOS 27.2, 2026-11-19); memtest, smcdata and smcretire unchanged.
+### D3DKMTSetProcessSchedulingPriorityClass (0064)
+
+The Intel line's `0030` for this line, unchanged. On the arm64 engine r5 (M5 Max, macOS 27.2, 2026-11-17) the same
+"unimplemented function GDI32.dll.D3DKMTSetProcessSchedulingPriorityClass, aborting" from Steam's 32-bit service came
+right before an `assert_steam.exe` dump ("CSteamEngine::BMainLoop appears to have stalled > 15 seconds") each time the
+overlay opened in Forza Horizon 6; the overlay stayed empty and the game froze. With the patch a 32-bit test finds the
+export and gets STATUS_SUCCESS. The overlay drew and closed normally in a local build that also included Wine
+`0063` and an ARM64EC DXVK change that made the swapchain methods detourable. The overlay is expected to work with
+CI's x86-64 renderers and `0063`; that combination still needs a run.
+### msync (0065)
+
+`0065` brings msync to this line. `dlls/ntdll/unix/msync.[ch]` and `server/msync.[ch]` are byte-identical to CrossOver
+26.3.0's published sources (`crossover-sources-26.3.0.tar.gz`, pinned in `inputs.json`); the glue is ported to 11.18's
+inproc sync, a thread's alert slot is no longer passed to close() when it exits, and
+`get_inproc_sync_fd` carries the msync slot index (protocol 963). `tests/x64-fidelity/msync-pingpong.c` on an M5 Max
+(2026-11-22, an engine whose ntdll.so was built 2026-11-20 and wineserver 2026-11-16), without and with msync: event
+ping-pong 18.2 to 7.0 us, 8 threads on a semaphore and a mutex 1.234 to 0.090 s, and its WaitAny/WaitAll, APC and
+abandoned-mutex checks pass both ways (12/12); `msync-thread-exit` passes both ways too. The earlier figures in this
+paragraph (18.0 to 7.2 us, 1.24 to 0.089 s) came from the same program before it moved under `tests/`, when its
+abandoned-mutex check did not abandon the mutex. Forza Horizon 6:
+"msync: up and running", 400 km/h through Tokyo with no Low Streaming Bandwidth warning. It applies to every bottle whose
+sync is msync, which is Highball's default, so in practice every arm64 bottle gets it, Microsoft Flight Simulator
+2024's included; nobody has tried that game with it yet, nor a 16 GB Mac. Upstream Wine is already at protocol 963 with
+a different layout, so the next rebase has to renumber.
+
+Other programs on the same engine with WINEMSYNC=1 (M5 Max, macOS 27.2, 2026-11-17): Steam's client, its CEF web helper
+(GPU web views on and off) and the Steam overlay ran all day; EA SPORTS FC 27 (D3D12 through vkd3d-proton) ran three
+sessions through its menus and settings; the test program above. The only hang seen was the overlay freeze that 0064
+fixes (Steam's service ending on a missing gdi32 export), not a wait. Highball's
+note that Steam's web helper hung under msync on Wine 10 did not reproduce here.
+
+Source and licence: msync is CodeWeavers' code (Marc-Aurel Zent) from CrossOver's Wine tree, published under Wine's
+LGPL-2.1 or later in CrossOver 26.3.0's source tarball; the files keep their copyright headers.
+
+### macdrv_functions for DXMT (0066)
+
+DXMT's `winemetal.so` reads the `macdrv_functions` table from `winemac.so` to attach a Metal view to a window. Without
+it a D3D11 program on DXMT ends at swapchain creation with "Failed to create metal view, it seems like your Wine has
+no exported symbols needed by DXMT." `0066` exports the table. `tests/dxmt-metalview/d3d11win.c` (x86-64: a 400x300
+window with a D3D11 swapchain, cleared and presented) on an M5 Max, macOS 27.2, 2026-11-29: a local copy of the
+`arm64-kk-wine11.18-r5` engine (its `ntdll.so` and `wineserver` carry other local changes) with upstream DXMT's builds
+(`faa73e4`, with the rpath below added to `winemetal.so`) got that error with the r5 release's own `winemac.so`; with `winemac.so` built from the pinned tarball, the
+series and `0066` it created the device and swapchain, presented every frame without a failure (770 in 6 s) and the
+window showed the clear colour on screen. The same program built for i686, on DXMT's i386 DLLs, presented 641 frames in
+5 s without a failure. That `winemac.so` came from a reduced configure line, not CI's.
+
+Top-level windows only: the same test with the swapchain on a child window still fails, as it does without the patch,
+and windows of another process are not handled (Steam's web views stay on their current renderer).
+
+The patch is not enough to ship DXMT here. An engine also needs DXMT's `aarch64-unix`/`aarch64-windows` build under
+`renderers/dxmt`, `winemetal.dll` where a prefix gets its placeholder (Wine 11 does not load a builtin that has no file
+in `system32`), and, in this engine layout, an rpath from `winemetal.so` to `engine/lib/wine/aarch64-unix`
+(`@loader_path/../../../../engine/lib/wine/aarch64-unix`) so it finds `winemac.so` and `ntdll.so`.
