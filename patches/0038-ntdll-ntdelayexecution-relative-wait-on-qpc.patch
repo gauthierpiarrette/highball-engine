@@ -1,0 +1,54 @@
+ntdll: NtDelayExecution measures relative waits on the performance counter.
+
+A relative wait now computes its deadline from NtQueryPerformanceCounter, yields once, then
+waits with select() until the counter reaches it. The original commit message says only "Some
+applications are very timing sensitive."; dw-proton added it in the commit (b816be48) that made
+Endfield start on Linux again after its January 2026 update, and FineWine counts timing among
+ACE's start-up needs. Absolute waits are unchanged.
+
+From: Etaash Mathamsetty (dw-proton), via stoicswe/Endfield_FineWine at f8f7f23b (patches/x64)/stage2-dwproton/misc 0011.
+Upstream: dw-proton; not sent to WineHQ.
+Tested with 0036 to 0042 together on 2026-12-12: Arknights: Endfield (Epic, game 1.7.2,
+GRYPHLINK 1.6.0) on an M5 Pro, macOS 27.2, Highball 0.10.31, DXMT, msync. See patches/README.md.
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index eb8ee7f..11e203a 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2594,16 +2594,31 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+     {
+         for (;;) select( 0, NULL, NULL, NULL, NULL );
+     }
+-    else
++    else if (timeout->QuadPart < 0)
+     {
++        timeout_t when = -timeout->QuadPart, diff;
+         LARGE_INTEGER now;
+-        timeout_t when, diff;
+ 
+-        if ((when = timeout->QuadPart) < 0)
++        NtQueryPerformanceCounter( &now, NULL );
++        when += now.QuadPart;
++
++        NtYieldExecution();
++
++        for (;;)
+         {
+-            NtQuerySystemTime( &now );
+-            when = now.QuadPart - when;
++            struct timeval tv;
++            NtQueryPerformanceCounter( &now, NULL );
++            diff = (when - now.QuadPart + 9) / 10;
++            if (diff <= 0) break;
++            tv.tv_sec = diff / 1000000;
++            tv.tv_usec = diff % 1000000;
++            if (select( 0, NULL, NULL, NULL, &tv ) != -1) break;
+         }
++    }
++    else
++    {
++        timeout_t when = timeout->QuadPart, diff;
++        LARGE_INTEGER now;
+ 
+         /* Note that we yield after establishing the desired timeout, but
+            we only care about the result of the yield for zero timeouts */

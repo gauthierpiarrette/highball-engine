@@ -1,0 +1,105 @@
+ntdll: under Rosetta, the 0F 1F multi-byte NOP is skipped and privileged instructions are reported as such.
+
+Two Rosetta 2 behaviours that Linux does not have:
+- Rosetta raises an illegal-instruction fault on the multi-byte NOP (0F 1F /0) that VMProtect-style
+  code emits throughout. CrossOver's CW HACK 20186 skips 0F 1E (CET) but not 0F 1F, so the protector
+  got EXCEPTION_ILLEGAL_INSTRUCTION, and its recovery ended in "virtual_setup_exception stack overflow" at
+  0x6fff... while Endfield.exe started, and the game closed about 50 ms after launch.
+  handle_multibyte_nop() decodes the NOP's length (prefixes, ModRM, SIB, displacement) and steps over it.
+- Rosetta reports a privileged instruction (ACE-BASE.sys reads CR3 with mov reg,cr3) as an invalid
+  opcode instead of #GP, so Wine handed ACE EXCEPTION_ILLEGAL_INSTRUCTION where Linux gives
+  EXCEPTION_PRIV_INSTRUCTION, and ACE stopped with "driver error 13". The invalid-opcode path now
+  asks is_privileged_instr() first.
+
+Both are inside #ifdef __APPLE__ in segv_handler, after Highball's foreign-thread check (0028).
+FineWine's diagnostic ERR line that printed every illegal instruction is left out.
+
+From: Endfield_FineWine, stoicswe/Endfield_FineWine at f8f7f23b (patches/x64)/stage1-macos/0001.
+Upstream: not sent; the NOP decoder is general for any x86-64 program under Rosetta.
+Tested with 0036 to 0042 together on 2026-12-12: Arknights: Endfield (Epic, game 1.7.2,
+GRYPHLINK 1.6.0) on an M5 Pro, macOS 27.2, Highball 0.10.31, DXMT, msync. See patches/README.md.
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 360d49a..7c737de 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2017,6 +2017,62 @@ static inline BOOL handle_cet_nop( ucontext_t *sigcontext, CONTEXT *context )
+     return FALSE;
+ }
+ 
++/***********************************************************************
++ *           handle_multibyte_nop
++ *
++ * Decode a documented 0F 1F /0 NOP reported as an invalid opcode on macOS.
++ * Do not suppress faults for LOCK, reserved /reg encodings or incomplete
++ * instructions. Address-size override selects 32-bit addressing in long mode;
++ * SIB and displacement lengths are the same as for 64-bit addressing.
++ */
++static inline BOOL handle_multibyte_nop( ucontext_t *sigcontext, CONTEXT *context )
++{
++    BYTE instr[15], modrm;
++    unsigned int p = 0, mod, rm, disp = 0;
++    unsigned int len = virtual_uninterrupted_read_memory( (BYTE *)context->Rip, instr, sizeof(instr) );
++
++    while (p < len)
++    {
++        switch (instr[p])
++        {
++        case 0xf0: /* LOCK is invalid on NOP. */
++        case 0xf2: /* Do not accept undocumented repeat-prefix forms. */
++        case 0xf3:
++            return FALSE;
++        case 0x26: case 0x2e: case 0x36: case 0x3e: case 0x64: case 0x65:
++        case 0x66: case 0x67:
++        case 0x40: case 0x41: case 0x42: case 0x43:
++        case 0x44: case 0x45: case 0x46: case 0x47:
++        case 0x48: case 0x49: case 0x4a: case 0x4b:
++        case 0x4c: case 0x4d: case 0x4e: case 0x4f:
++            p++;
++            continue;
++        }
++        break;
++    }
++    if (len - p < 3 || instr[p] != 0x0f || instr[p + 1] != 0x1f) return FALSE;
++    p += 2;
++    modrm = instr[p++];
++    if (modrm & 0x38) return FALSE; /* Only /0 is documented. */
++    mod = modrm >> 6;
++    rm = modrm & 7;
++    if (mod != 3 && rm == 4)
++    {
++        BYTE sib;
++        if (p >= len) return FALSE;
++        sib = instr[p++];
++        if (mod == 0 && (sib & 7) == 5) disp = 4;
++    }
++    if (mod == 1) disp = 1;
++    else if (mod == 2 || (mod == 0 && rm == 5)) disp = 4;
++    if (disp > len - p) return FALSE;
++    p += disp;
++    /* len is bounded by the architectural 15-byte instruction limit. */
++    RIP_sig(sigcontext) += p;
++    TRACE_(seh)( "skipped multi-byte NOP (0F 1F /0), length %u\n", p );
++    return TRUE;
++}
++
+ /***********************************************************************
+  *           emulate_xgetbv
+  *
+@@ -2565,8 +2621,16 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+ #ifdef __APPLE__
+         /* CW HACK 20186 */
+         if (handle_cet_nop( ucontext, &context.c )) return;
++        if (handle_multibyte_nop( ucontext, &context.c )) return;
+         /* CW HACK 23427 */
+         if (emulate_xgetbv( ucontext, &context.c )) return;
++        /* Endfield_FineWine stage-2 fix: Rosetta reports privileged instructions (e.g. mov reg,cr3
++           in ACE-BASE.sys) as invalid-opcode faults instead of #GP, so Wine would hand the app an
++           EXCEPTION_ILLEGAL_INSTRUCTION where on Linux (#GP) it gets EXCEPTION_PRIV_INSTRUCTION.
++           Deliver the privileged-instruction exception here too, so the anti-cheat's own SEH handler
++           processes it the same way it does on Linux (fixes ACE "driver error 13"). */
++        rec.ExceptionCode = is_privileged_instr( &context.c );
++        if (rec.ExceptionCode) break;
+ #endif
+         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+         break;
