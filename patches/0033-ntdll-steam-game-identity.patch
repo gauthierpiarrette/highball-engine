@@ -1,0 +1,282 @@
+Use a named macOS loader for a mapped Steam game
+
+Select the game bundle in the Wine parent using the Unix executable path already resolved by NtCreateUserProcess. Accept a bundle only if its adjacent ntdll.so resolves to the same file as the running engine. Prepare the macOS process responsibility attributes before forking. On failure, keep the existing Wine loader path.
+
+Verified on macOS 27.2.1 (Apple Silicon, Rosetta), with the Intel series
+applied to the pinned CrossOver 26.3 sources. Built x86_64 ntdll.so and
+wineserver. In an isolated prefix, a single Windows parent launched nine
+x64 children. proc_pidpath reported the named loader on repeated mapped
+launches. Another executable with the same name, a different or dangling
+ntdll.so link, an unlaunchable bundle and a missing map all used the
+engine loader. Restoring the bundle and map restored the named launch.
+Run sh tests/steam-game-identity/lookup.sh <patched-wine-source> to check
+the lookup separately.
+
+Upstream: not sent.
+
+--- /dev/null
++++ b/dlls/ntdll/unix/game_loader.h
+@@ -0,0 +1,91 @@
++/* Highball's macOS loader selection, shared with the standalone lookup test. */
++
++#include <dirent.h>
++#include <limits.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* The bundle contains a copy of wine and a link to its engine's ntdll.so.
++ * A different or dangling link means it was prepared for another engine. */
++static bool same_game_engine( const char *bundle_dir, const char *engine_dir )
++{
++    char path[PATH_MAX];
++    struct stat bundled, running;
++    int n;
++
++    n = snprintf( path, sizeof(path), "%s/ntdll.so", bundle_dir );
++    if (n < 0 || (size_t)n >= sizeof(path) || stat( path, &bundled ) == -1) return false;
++    n = snprintf( path, sizeof(path), "%s/ntdll.so", engine_dir );
++    if (n < 0 || (size_t)n >= sizeof(path) || stat( path, &running ) == -1) return false;
++    return S_ISREG( bundled.st_mode ) && bundled.st_dev == running.st_dev && bundled.st_ino == running.st_ino;
++}
++
++static bool read_game_map( FILE *file, const char *actual, char bundle[NAME_MAX + 2] )
++{
++    char line[PATH_MAX + 2];
++    size_t len;
++
++    if (!fgets( bundle, NAME_MAX + 2, file )) return false;
++    len = strlen( bundle );
++    if (len < 6 || strcmp( bundle + len - 5, ".app\n" ) || strchr( bundle, '/' ) || strchr( bundle, '\\' ))
++        return false;
++    bundle[len - 1] = 0;
++
++    while (fgets( line, sizeof(line), file ))
++    {
++        len = strlen( line );
++        if (!len || line[len - 1] != '\n')
++        {
++            int ch;
++            while ((ch = getc( file )) != '\n' && ch != EOF) {}
++            continue;
++        }
++        line[len - 1] = 0;
++        if (!strcmp( actual, line )) return true;
++    }
++    return false;
++}
++
++static bool lookup_game_loader( const char *prefix, const char *unix_name, const char *engine_dir, char *out )
++{
++    char actual[PATH_MAX], root[PATH_MAX];
++    struct dirent *entry;
++    bool found = false;
++    DIR *dir;
++    int n;
++
++    n = snprintf( root, sizeof(root), "%s/highball-identities", prefix );
++    if (!unix_name || n < 0 || (size_t)n >= sizeof(root) || !(dir = opendir( root ))) return false;
++    if (!realpath( unix_name, actual )) goto done;
++
++    while (!found && (entry = readdir( dir )))
++    {
++        const char *name = entry->d_name;
++        size_t digits;
++        char map[PATH_MAX], bundle[NAME_MAX + 2], bundle_dir[PATH_MAX];
++        FILE *file;
++        bool mapped;
++
++        if (strncmp( name, "steam-", 6 )) continue;
++        digits = strspn( name + 6, "0123456789" );
++        if (!digits || strcmp( name + 6 + digits, ".paths" )) continue;
++
++        n = snprintf( map, sizeof(map), "%s/%s", root, name );
++        if (n < 0 || (size_t)n >= sizeof(map) || !(file = fopen( map, "r" ))) continue;
++        mapped = read_game_map( file, actual, bundle );
++        fclose( file );
++        if (!mapped) continue;
++
++        n = snprintf( bundle_dir, sizeof(bundle_dir), "%s/%.*s/%s/Contents/MacOS", root, (int)(6 + digits), name, bundle );
++        if (n < 0 || (size_t)n >= sizeof(bundle_dir) || !same_game_engine( bundle_dir, engine_dir )) continue;
++        n = snprintf( out, PATH_MAX, "%s/wine", bundle_dir );
++        found = n > 0 && n < PATH_MAX && access( out, X_OK ) == 0;
++    }
++done:
++    closedir( dir );
++    return found;
++}
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -73,6 +73,9 @@
+ # include <libkern/OSCacheControl.h>
+ # include "coop_proto.h"
+ # include <crt_externs.h>
++# ifdef __x86_64__
++#  include "game_loader.h"
++# endif
+ # ifndef _POSIX_SPAWN_DISABLE_ASLR
+ #  define _POSIX_SPAWN_DISABLE_ASLR 0x0100
+ # endif
+@@ -788,12 +791,61 @@
+     execv( argv[1], argv + 1 );
+ }
+ 
++#if defined(__APPLE__) && defined(__x86_64__)
++struct game_loader
++{
++    posix_spawnattr_t attr;
++    char path[PATH_MAX];
++};
++
++/* The Steam client can be multithreaded. Do the filesystem and dyld lookups,
++ * and prepare the spawn attributes, before spawn_process forks. */
++struct game_loader *prepare_game_loader( const char *unix_name, const struct pe_image_info *pe_info )
++{
++    int (*disclaim)(posix_spawnattr_t *, bool);
++    WORD machine = pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady ? native_machine : pe_info->machine;
++    char path[PATH_MAX];
++    struct game_loader *game;
++
++    if (machine != IMAGE_FILE_MACHINE_AMD64 || !lookup_game_loader( config_dir, unix_name, ntdll_dir, path ))
++        return NULL;
++    disclaim = dlsym( RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim" );
++    if (!disclaim || !(game = malloc( sizeof(*game) ))) return NULL;
++    if (!posix_spawnattr_init( &game->attr ))
++    {
++        if (!posix_spawnattr_setflags( &game->attr, POSIX_SPAWN_SETEXEC ) && !disclaim( &game->attr, true ))
++        {
++            strcpy( game->path, path );
++            return game;
++        }
++        posix_spawnattr_destroy( &game->attr );
++    }
++    free( game );
++    return NULL;
++}
++
++void release_game_loader( struct game_loader *game )
++{
++    if (!game) return;
++    posix_spawnattr_destroy( &game->attr );
++    free( game );
++}
++#endif
++
+ /* exec the appropriate wine loader for the specified machine */
+-static NTSTATUS loader_exec( char **argv, WORD machine, const char *image_path )
++static NTSTATUS loader_exec( char **argv, WORD machine, const char *image_path, struct game_loader *game )
+ {
+     static char noexec[] = "WINELOADERNOEXEC=1";
+ 
+     putenv( noexec );
++#if defined(__APPLE__) && defined(__x86_64__)
++    if (game)
++    {
++        argv[1] = game->path;
++        posix_spawn( NULL, game->path, NULL, &game->attr, argv + 1, environ );
++        /* SETEXEC only returns if the named launch failed. */
++    }
++#endif
+ 
+     if (((argv[1] = get_alternate_wineloader( machine )))) preloader_exec( argv, image_path, machine );
+ 
+@@ -808,7 +860,8 @@
+  *
+  * argv[0] and argv[1] must be reserved for the preloader and loader respectively.
+  */
+-NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info, const char *image_path )
++NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info, const char *image_path,
++                          struct game_loader *game )
+ {
+     WORD machine = pe_info->machine;
+     ULONGLONG res_start = pe_info->base;
+@@ -827,7 +880,7 @@
+     putenv( preloader_reserve );
+     putenv( socket_env );
+ 
+-    return loader_exec( argv, machine, image_path );
++    return loader_exec( argv, machine, image_path, game );
+ }
+ 
+ 
+@@ -2645,7 +2698,7 @@
+     /* default to 32-bit loader to support 32-bit prefixes */
+     if (machine == IMAGE_FILE_MACHINE_AMD64) machine = IMAGE_FILE_MACHINE_I386;
+ 
+-    loader_exec( new_argv, machine, argv[0] );
++    loader_exec( new_argv, machine, argv[0], NULL );
+     fatal_error( "could not exec the wine loader\n" );
+ }
+ 
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -871,8 +871,10 @@
+  *           spawn_process
+  */
+ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int socketfd,
+-                               int unixdir, char *winedebug, const struct pe_image_info *pe_info )
+-{
++                               int unixdir, char *winedebug, const struct pe_image_info *pe_info,
++                               const char *unix_name )
++{
++    struct game_loader *game;
+     NTSTATUS status = STATUS_SUCCESS;
+     int stdin_fd = -1, stdout_fd = -1;
+     pid_t pid;
+@@ -893,6 +895,7 @@
+                           winedebug, pe_info))
+         goto done;
+ 
++    game = prepare_game_loader( unix_name, pe_info );
+     if (!(pid = fork()))  /* child */
+     {
+         if (!(pid = fork()))  /* grandchild */
+@@ -963,7 +966,7 @@
+                 }
+             }
+ 
+-            exec_wineloader( argv, socketfd, pe_info, image_path_name_a );
++            exec_wineloader( argv, socketfd, pe_info, image_path_name_a, game );
+             _exit(1);
+         }
+ 
+@@ -979,6 +982,7 @@
+         } while (wret < 0 && errno == EINTR);
+     }
+     else status = STATUS_NO_MEMORY;
++    release_game_loader( game );
+ 
+ done: /* CrossOver Hack 10523 */
+     if (stdin_fd != -1 && stdin_fd != 0) close( stdin_fd );
+@@ -1406,7 +1410,7 @@
+ 
+     /* create the child process */
+ 
+-    if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info ))) goto done;
++    if ((status = spawn_process( params, socketfd[0], unixdir, winedebug, &pe_info, unix_name ))) goto done;
+ 
+     close( socketfd[0] );
+     socketfd[0] = -1;
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -214,7 +214,16 @@
+                                   const RTL_USER_PROCESS_PARAMETERS *params,
+                                   const struct pe_image_info *pe_info, DWORD *info_size );
+ extern char *get_alternate_wineloader( WORD machine );
+-extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info, const char *image_path );
++struct game_loader;
++#if defined(__APPLE__) && defined(__x86_64__)
++extern struct game_loader *prepare_game_loader( const char *unix_name, const struct pe_image_info *pe_info );
++extern void release_game_loader( struct game_loader *loader );
++#else
++static inline struct game_loader *prepare_game_loader( const char *unix_name, const struct pe_image_info *pe_info ) { return NULL; }
++static inline void release_game_loader( struct game_loader *loader ) {}
++#endif
++extern NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info, const char *image_path,
++                                 struct game_loader *game );
+ extern NTSTATUS load_builtin( const struct pe_image_info *image_info, UNICODE_STRING *nt_name,
+                               ANSI_STRING *exp_name, USHORT machine, SECTION_IMAGE_INFORMATION *info,
+                               void **module, SIZE_T *size, ULONG_PTR limit_low, ULONG_PTR limit_high, off_t offset );
