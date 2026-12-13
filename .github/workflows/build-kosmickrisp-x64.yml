@@ -1,0 +1,170 @@
+name: build-kosmickrisp-x64
+
+# KosmicKrisp for the Rosetta (x86_64) engine lines: the same Mesa commit and patch series as build-kosmickrisp-arm64
+# (inputs-arm64.json, kosmickrisp-arm64/steamac then kosmickrisp-arm64/highball), built as x86_64, with an x86_64
+# Khronos Vulkan loader. The archive has the arm64 one's layout: the loader is lib/libMoltenVK.dylib, the name Wine's
+# winevulkan opens, and VK_DRIVER_FILES points it at renderers/kosmickrisp/kosmickrisp_icd.json.
+#
+# Mesa cannot cross-compile KosmicKrisp: kk_clc, a build-time tool, links msl_compiler, a host library. So meson runs
+# under Rosetta (an x86_64 Python, from the universal /usr/bin/python3) and configures a native x86_64 build, and the
+# x86_64 tools it builds run under Rosetta during the build. mesa_clc and vtn_bindgen2 stay arm64 host tools, as in
+# the arm64 workflow. macOS 26's SDK is needed for Metal 4, so this runs on the arm64 macos-26 runner.
+
+on:
+  push:
+    paths:
+      - "kosmickrisp-arm64/**"
+      - "inputs-arm64.json"
+      - ".github/workflows/build-kosmickrisp-x64.yml"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "publish a GitHub release with the tarball"
+        type: boolean
+        default: false
+      ref_note:
+        description: "short note for the archive name"
+        default: "manual"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: pinned sources
+        run: |
+          set -euo pipefail
+          j() { python3 -c "import json;print(json.load(open('inputs-arm64.json'))['$1']['$2'])"; }
+          git init -q src/mesa
+          git -C src/mesa remote add origin "$(j mesa repo)"
+          git -C src/mesa fetch -q --depth 1 origin "$(j mesa commit)"
+          git -C src/mesa checkout -q --detach FETCH_HEAD
+          test "$(git -C src/mesa rev-parse HEAD)" = "$(j mesa commit)"
+          for name in Vulkan-Headers Vulkan-Loader; do
+            git clone -q --depth 1 --branch "$(j "$name" tag)" "$(j "$name" repo)" "src/$name"
+            test "$(git -C "src/$name" rev-parse HEAD)" = "$(j "$name" commit)"
+          done
+      - name: apply patch series
+        run: |
+          set -euo pipefail
+          for p in kosmickrisp-arm64/steamac/*.patch kosmickrisp-arm64/highball/*.patch; do
+            echo "applying $p"
+            git -C src/mesa apply --whitespace=nowarn --exclude='src/asahi/*' --exclude='src/gallium/drivers/asahi/*' "$PWD/$p"
+          done
+      - name: tools
+        run: |
+          set -euo pipefail
+          /usr/sbin/softwareupdate --install-rosetta --agree-to-license > /dev/null 2>&1 || true
+          arch -x86_64 /usr/bin/true
+          brew install -q meson ninja pkgconf cmake llvm spirv-llvm-translator spirv-tools glslang
+          python3 -m venv kk/venv
+          kk/venv/bin/pip -q install "mako==1.3.10" "pyyaml==6.0.3" "packaging==25.0"
+          # The meson that configures the x86_64 build runs as x86_64, so Mesa sees an x86_64 host machine.
+          # /usr/bin/python3 is 3.9, which meson 1.11 still runs on; Mesa's own scripts use kk/venv's Python.
+          arch -x86_64 /usr/bin/python3 -m venv kk/venv-x64
+          arch -x86_64 kk/venv-x64/bin/pip -q install "meson==1.11.2"
+          test "$(arch -x86_64 kk/venv-x64/bin/python -c 'import platform;print(platform.machine())')" = x86_64
+          echo "LLVM $(brew list --versions llvm), $(brew list --versions spirv-llvm-translator), $(xcodebuild -version | tr '\n' ' ')"
+      - name: host tools (mesa_clc, vtn_bindgen2)
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/kk/venv/bin:$PATH:$(brew --prefix llvm)/bin"
+          export PKG_CONFIG_PATH="$(brew --prefix spirv-llvm-translator)/lib/pkgconfig:$(brew --prefix llvm)/lib/pkgconfig"
+          meson setup kk/build-clc src/mesa --prefix="$PWD/kk/clc" --buildtype=release -Db_ndebug=true \
+            -Dplatforms= -Dvulkan-drivers= -Dgallium-drivers= -Dopengl=false -Dglx=disabled \
+            -Degl=disabled -Dgbm=disabled -Dzstd=disabled \
+            -Dllvm=enabled -Dshared-llvm=enabled \
+            -Dmesa-clc=enabled -Dinstall-mesa-clc=true \
+            -Dprecomp-compiler=enabled -Dinstall-precomp-compiler=true
+          ninja -C kk/build-clc install > kk/clc-build.log || { tail -40 kk/clc-build.log; exit 1; }
+      - name: driver (x86_64)
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/kk/venv/bin:$PWD/kk/clc/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=26.0
+          # -arch on every compiler: ninja is arm64 and starts them as arm64 processes.
+          export CC="clang -arch x86_64" CXX="clang++ -arch x86_64" OBJC="clang -arch x86_64" OBJCXX="clang++ -arch x86_64"
+          # Homebrew's .pc files describe arm64 libraries; the driver links only system ones.
+          export PKG_CONFIG_LIBDIR=/nonexistent
+          arch -x86_64 kk/venv-x64/bin/meson setup kk/build src/mesa --buildtype=release -Db_ndebug=true \
+            -Dplatforms=macos -Dvulkan-drivers=kosmickrisp -Dgallium-drivers= -Dopengl=false \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dzstd=disabled -Dexpat=disabled \
+            -Dllvm=disabled -Dspirv-tools=disabled -Dmesa-clc=system -Dprecomp-compiler=enabled \
+            --prefer-static > kk/driver-setup.log || { tail -40 kk/driver-setup.log; exit 1; }
+          grep -q 'Host machine cpu family: x86_64' kk/driver-setup.log
+          ninja -C kk/build src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib > kk/driver-build.log || { tail -40 kk/driver-build.log; exit 1; }
+      - name: loader (x86_64)
+        run: |
+          set -euo pipefail
+          cmake -S src/Vulkan-Headers -B kk/headers -DCMAKE_INSTALL_PREFIX="$PWD/kk/headers-install" -DVULKAN_HEADERS_ENABLE_MODULE=OFF > /dev/null
+          cmake --install kk/headers > /dev/null
+          # CMAKE_SYSTEM_NAME makes this a cross build, so CMake keeps CMAKE_SYSTEM_PROCESSOR and the loader builds its
+          # x86_64 assembly for unknown device functions (it looks for an arm64 assembler otherwise, and drops them).
+          cmake -G Ninja -S src/Vulkan-Loader -B kk/loader -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DVULKAN_HEADERS_INSTALL_DIR="$PWD/kk/headers-install" -DBUILD_TESTS=OFF > kk/loader-setup.log 2>&1
+          if grep -q 'Could not find working' kk/loader-setup.log; then cat kk/loader-setup.log; exit 1; fi
+          ninja -C kk/loader > kk/loader-build.log || { tail -40 kk/loader-build.log; exit 1; }
+      - name: package
+        env:
+          REF_NOTE: ${{ github.event.inputs.ref_note || 'push' }}
+        run: |
+          set -euo pipefail
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          note="$REF_NOTE"
+          name="kosmickrisp-x64-${stamp}-${note}"
+          DRIVER=out/renderers/kosmickrisp/libvulkan_kosmickrisp.dylib
+          LOADER=out/lib/libMoltenVK.dylib
+          mkdir -p out/lib out/renderers/kosmickrisp out/licenses
+          cp kk/build/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib "$DRIVER"
+          cp "$(find kk/loader/loader -name 'libvulkan.1.*.dylib' -type f | head -1)" "$LOADER"
+          install_name_tool -id @rpath/libvulkan_kosmickrisp.dylib "$DRIVER"
+          install_name_tool -id @rpath/libMoltenVK.dylib "$LOADER"
+          for lib in "$DRIVER" "$LOADER"; do
+            test "$(lipo -archs "$lib")" = x86_64
+            # Only system libraries: nothing of the build machine may reach a player's Mac.
+            if otool -L "$lib" | sed 1,2d | grep -qv -e '^[[:space:]]*/usr/lib/' -e '^[[:space:]]*/System/'; then
+              otool -L "$lib"; exit 1
+            fi
+            codesign --force -s - "$lib"
+          done
+          # Output to files first: `nm | grep -q` under pipefail fails when grep stops reading early.
+          nm -gU "$DRIVER" > kk/driver-exports.txt
+          grep -q ' _vk_icdGetInstanceProcAddr$' kk/driver-exports.txt
+          nm -gU "$LOADER" > kk/loader-exports.txt
+          grep -q ' _vkGetInstanceProcAddr$' kk/loader-exports.txt
+          strings -a "$DRIVER" > kk/driver-strings.txt
+          grep -q HB_PRESENT_PACE_FPS kk/driver-strings.txt
+          printf '{"file_format_version": "1.0.1", "ICD": {"library_path": "./libvulkan_kosmickrisp.dylib", "api_version": "1.4.305"}}\n' \
+            > out/renderers/kosmickrisp/kosmickrisp_icd.json
+          cp src/mesa/docs/license.rst out/licenses/Mesa-license.rst
+          cp kosmickrisp-arm64/steamac/LICENSE out/licenses/steamac-LICENSE
+          cp kosmickrisp-arm64/steamac/NOTICE out/licenses/steamac-NOTICE
+          cp src/Vulkan-Loader/LICENSE.txt out/licenses/Vulkan-Loader-LICENSE
+          {
+            echo "x86_64 build. Mesa $(git -C src/mesa rev-parse HEAD) plus kosmickrisp-arm64/steamac and kosmickrisp-arm64/highball:"
+            ls kosmickrisp-arm64/steamac kosmickrisp-arm64/highball
+            echo "Vulkan-Loader $(git -C src/Vulkan-Loader rev-parse HEAD) as lib/libMoltenVK.dylib"
+            echo "built by highball-engine $(git rev-parse HEAD) with $(xcodebuild -version | tr '\n' ' '), $(brew list --versions llvm), $(brew list --versions spirv-llvm-translator)"
+          } > out/BUILD.txt
+          (cd out && shasum -a 256 lib/libMoltenVK.dylib renderers/kosmickrisp/libvulkan_kosmickrisp.dylib) | tee -a out/BUILD.txt
+          tar -czf "$name.tar.gz" -C out .
+          shasum -a 256 "$name.tar.gz" | tee "$name.tar.gz.sha256"
+          echo "ARCHIVE=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kosmickrisp-x64
+          path: |
+            ${{ env.ARCHIVE }}.tar.gz
+            ${{ env.ARCHIVE }}.tar.gz.sha256
+          retention-days: 14
+      - name: release
+        if: ${{ github.event.inputs.publish_release == 'true' || contains(github.event.head_commit.message, '[publish]') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$ARCHIVE" "$ARCHIVE.tar.gz" "$ARCHIVE.tar.gz.sha256" --title "$ARCHIVE" --target "$GITHUB_SHA" \
+            --notes "KosmicKrisp (Mesa's Vulkan driver on Metal 4) built as x86_64 for the Rosetta engine lines, with steamac's and Highball's patches, and an x86_64 Khronos Vulkan loader. See BUILD.txt inside."

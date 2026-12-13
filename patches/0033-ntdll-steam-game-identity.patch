@@ -1,6 +1,6 @@
 Use a named macOS loader for a mapped Steam game
 
-Select the game bundle in the Wine parent using the Unix executable path already resolved by NtCreateUserProcess. Accept a bundle only if its adjacent ntdll.so resolves to the same file as the running engine. Prepare the macOS process responsibility attributes before forking. On failure, keep the existing Wine loader path.
+Select the game bundle in the Wine parent using the Unix executable path already resolved by NtCreateUserProcess. Accept a bundle only if its adjacent ntdll.so resolves to the same file as the running engine. Engine installs are immutable, so the ntdll.so check identifies the engine without comparing the bundle's copied wine executable. Prepare the macOS process responsibility attributes before forking. On failure, keep the existing Wine loader path.
 
 Verified on macOS 27.2.1 (Apple Silicon, Rosetta), with the Intel series
 applied to the pinned CrossOver 26.3 sources. Built x86_64 ntdll.so and
