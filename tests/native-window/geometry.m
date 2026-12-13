@@ -2,6 +2,7 @@
 #import "macdrv_cocoa.h"
 #include <assert.h>
 #include <stdio.h>
+#include <float.h>
 
 #include "mask.inc"
 
@@ -45,6 +46,7 @@ bool cursor_clipping_locks_windows = false, allow_immovable_windows = false;
 - (void)setContentMaxSize:(NSSize)size { currentMax = size; }
 - (void)setMovable:(BOOL)value {}
 - (BOOL)allowsMovingWithMaximized:(BOOL)value { return YES; }
+#include "fixed.inc"
 #include "prevent.inc"
 #include "limits.inc"
 #include "zoom.inc"
@@ -66,11 +68,11 @@ int main(void)
     assert(NSEqualSizes(g->currentMin, NSMakeSize(640,480)) && NSEqualSizes(g->currentMax, g->currentMin));
     g->enteringFullScreen = YES;
     [g adjustFeaturesForState];
-    assert(NSEqualSizes(g->currentMax, g->savedContentMaxSize));
+    assert(g->currentMax.width == FLT_MAX && g->currentMax.height == FLT_MAX);
     g->enteringFullScreen = NO;
     g->fixtureStyle |= NSWindowStyleMaskFullScreen;
     [g adjustFeaturesForState];
-    assert(NSEqualSizes(g->currentMin, g->savedContentMinSize));
+    assert(NSEqualSizes(g->currentMin, NSZeroSize));
     g->fixtureStyle &= ~NSWindowStyleMaskFullScreen;
     [g adjustFeaturesForState];
     assert(NSEqualSizes(g->currentMax, NSMakeSize(640,480)) && NSEqualSizes(g->currentMin, g->currentMax));

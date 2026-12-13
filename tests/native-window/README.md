@@ -1,16 +1,11 @@
-# Native Steam and game windows
+# Native game windows on macOS
 
-On macOS, apply the Intel patches to the pinned Wine source and configure its
-x86_64 build. Run:
+Apply the Intel patch series to the pinned Wine source and configure an x86_64 build. Run
 
 ```sh
 sh tests/native-window/check.sh /path/to/patched/wine /path/to/wine-build
 ```
 
-The first check calls the driver's window feature and title-change functions
-with Win32 window data. It covers the Steam opt-in, renaming the library
-window, auxiliary windows, fixed-size and resizable games, client-drawn
-frames and Win32 fullscreen. The second check records the size limits set
-by the AppKit methods in windowed mode, on entry to a Space and on exit.
-Neither check starts Steam or needs a logged-in account. Actual window
-appearance and fullscreen transitions require a desktop session.
+The feature check feeds Win32 styles and rectangles to winemac. It covers fixed-size and resizable windows, existing client-drawn frames and Win32 fullscreen. The AppKit checks use recorders for window size limits, zoom and cursor clipping. They exercise a clip requested before the window becomes key, a later rectangle, a native Space transition, loss of focus and explicit release.
+
+To try the policy with a game, set the string `NativeGameWindow` under `HKCU\Software\Wine\AppDefaults\<game.exe>\Mac Driver` and restart the game. Use `y` for the native fullscreen button or `free` to also release the cursor in windowed mode. Remove the value to restore the default.

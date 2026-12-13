@@ -1,47 +1,142 @@
-Offer an AppKit fullscreen Space for a game's ordinary decorated window
-
-Read NativeGameWindow from the game's AppDefaults Mac Driver key. The y
-mode enables fullscreen and free also releases the cursor in windowed
-mode. Client-drawn, popup, child, owned, shaped, tool, layered, inactive
-and Win32 fullscreen windows keep Wine's usual policy.
-
-The AppKit fullscreen button needs a resizable style mask. Keep the
-original Win32 resize permission and windowed size constraints. If the
-game did not provide a maximize box or sizing frame, Option-clicking
-the added button does not send a Win32 maximize request.
-
-Verified on the pinned Intel CrossOver 26.3 source with the full series
-applied without fuzz. Built x86_64 winemac.so. Its exports and linked
-libraries match the same-toolchain unpatched module. tests/native-window
-checks window eligibility, size limits and zoom dispatch without a GUI.
-
-Upstream: not sent.
-
 --- a/dlls/winemac.drv/cocoa_app.h
 +++ b/dlls/winemac.drv/cocoa_app.h
-@@ -110,6 +110,8 @@
+@@ -87,6 +87,8 @@
+     NSTimeInterval lastSetCursorPositionTime;
+ 
+     id<WineClipCursorHandler> clipCursorHandler;
++    BOOL hasGameClipRequest;
++    CGRect gameClipRequest;  /* Win32 screen coordinates, before Retina conversion */
+ 
+     NSImage* applicationIcon;
+ 
+@@ -110,10 +112,13 @@
  @property (nonatomic, copy) NSString *explicitAppUserModelID;  /* CW Hack 22310 */
  
  @property (readonly) BOOL clippingCursor;
 +
-+    - (BOOL) stopClippingCursor;
  @property (nonatomic) NSTimeInterval lastSetCursorPositionTime;
  
      + (WineApplicationController*) sharedController;
+ 
++    - (BOOL) requestCursorClip:(CGRect)rect;
++    - (BOOL) updateGameCursorClipForWindow:(NSWindow*)window;
+     - (void) transformProcessToForeground:(BOOL)activateIfTransformed;
+     - (void) tryToActivateIgnoringOtherApps:(BOOL)ignore;
+ 
 --- a/dlls/winemac.drv/cocoa_app.m
 +++ b/dlls/winemac.drv/cocoa_app.m
-@@ -2865,6 +2865,11 @@
-             }
+@@ -1361,6 +1361,42 @@
+         [self updateWindowsForCursorClipping];
+ 
+         return TRUE;
++    }
++
++    - (BOOL) applyCursorClip:(CGRect)rect
++    {
++        if (!CGRectIsInfinite(rect))
++        {
++            rect = cgrect_mac_from_win(rect);
++            NSRect nsrect = NSRectFromCGRect(rect);
++            [self flipRect:&nsrect];
++            for (NSScreen* screen in [NSScreen screens])
++                if (!NSContainsRect(nsrect, [screen frame])) return [self startClippingCursor:rect];
++        }
++        return [self stopClippingCursor];
++    }
++
++    - (BOOL) updateGameCursorClipForWindow:(NSWindow*)window
++    {
++        if (!hasGameClipRequest) return TRUE;
++        if (!window || ![NSApp isActive] ||
++            ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window usesFreeWindowedCursor]))
++            return [self stopClippingCursor];
++        return [self applyCursorClip:gameClipRequest];
++    }
++
++    - (BOOL) requestCursorClip:(CGRect)rect
++    {
++        if (native_game_window_free_cursor)
++        {
++            hasGameClipRequest = !CGRectIsInfinite(rect);
++            if (hasGameClipRequest)
++            {
++                gameClipRequest = rect;
++                return [self updateGameCursorClipForWindow:[NSApp keyWindow]];
++            }
++        }
++        return [self applyCursorClip:rect];
+     }
+ 
+     - (BOOL) clippingCursor
+@@ -1977,6 +2013,7 @@
+             NSWindow* window = [note object];
+             [keyWindows removeObjectIdenticalTo:window];
+             [keyWindows insertObject:window atIndex:0];
++            [self updateGameCursorClipForWindow:window];
+             // CrossOver Hack 10912: Mac Edit menu
+             [self changeEditMenuKeyEquivalentsForWindow:window];
+         }];
+@@ -1986,6 +2023,7 @@
+                         object:nil
+                          queue:nil
+                     usingBlock:^(NSNotification *note){
++            [self updateGameCursorClipForWindow:nil];
+             [self changeEditMenuKeyEquivalentsForWindow:nil];
+         }];
+ 
+@@ -2442,6 +2480,7 @@
+             [self setMode:mode forDisplay:[displayID unsignedIntValue]];
          }
  
-+        NSWindow* keyWindow = [NSApp keyWindow];
-+        if (clipping && [keyWindow isKindOfClass:[WineWindow class]] &&
-+            [(WineWindow*)keyWindow usesFreeWindowedCursor])
-+            clipping = FALSE;
-+
-         if (clipping)
-             ret = [controller startClippingCursor:rect];
-         else
++        [self updateGameCursorClipForWindow:[NSApp keyWindow]];
+         [self updateFullscreenWindows];
+         [self adjustWindowLevels:YES];
+ 
+@@ -2484,6 +2523,7 @@
+         macdrv_event* event;
+         WineEventQueue* queue;
+ 
++        [self updateGameCursorClipForWindow:nil];
+         [self invalidateGotFocusEvents];
+ 
+         if (!temporarilyIgnoreResignEventsForDialog)
+@@ -2840,35 +2880,7 @@
+ 
+     OnMainThread(^{
+         WineApplicationController* controller = [WineApplicationController sharedController];
+-        BOOL clipping = FALSE;
+-        CGRect rect = r;
+-
+-        if (!CGRectIsInfinite(rect))
+-            rect = cgrect_mac_from_win(rect);
+-
+-        if (!CGRectIsInfinite(rect))
+-        {
+-            NSRect nsrect = NSRectFromCGRect(rect);
+-            NSScreen* screen;
+-
+-            /* Convert the rectangle from top-down coords to bottom-up. */
+-            [controller flipRect:&nsrect];
+-
+-            clipping = FALSE;
+-            for (screen in [NSScreen screens])
+-            {
+-                if (!NSContainsRect(nsrect, [screen frame]))
+-                {
+-                    clipping = TRUE;
+-                    break;
+-                }
+-            }
+-        }
+-
+-        if (clipping)
+-            ret = [controller startClippingCursor:rect];
+-        else
+-            ret = [controller stopClippingCursor];
++        ret = [controller requestCursorClip:r];
+     });
+ 
+     return ret;
 --- a/dlls/winemac.drv/cocoa_window.h
 +++ b/dlls/winemac.drv/cocoa_window.h
 @@ -32,6 +32,8 @@
@@ -84,7 +179,16 @@ Upstream: not sent.
          window->_lastDisplayTime = [[NSDate distantPast] timeIntervalSinceReferenceDate];
  
          [window registerForDraggedTypes:@[(NSString*)kUTTypeData, (NSString*)kUTTypeContent]];
-@@ -1259,7 +1264,8 @@
+@@ -1256,10 +1261,17 @@
+         [super dealloc];
+     }
+ 
++    - (BOOL) fixedGameInSpace
++    {
++        return nativeGameWindow && !resizable &&
++               (enteringFullScreen || ([self styleMask] & NSWindowStyleMaskFullScreen));
++    }
++
      - (BOOL) preventResizing
      {
          BOOL preventForClipping = cursor_clipping_locks_windows && [[WineApplicationController sharedController] clippingCursor];
@@ -94,7 +198,19 @@ Upstream: not sent.
      }
  
      - (BOOL) allowsMovingWithMaximized:(BOOL)inMaximized
-@@ -1333,7 +1339,11 @@
+@@ -1291,6 +1303,11 @@
+             [self setContentMinSize:size];
+             [self setContentMaxSize:size];
+         }
++        else if ([self fixedGameInSpace])
++        {
++            [self setContentMinSize:NSZeroSize];
++            [self setContentMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
++        }
+         else
+         {
+             [self setContentMaxSize:savedContentMaxSize];
+@@ -1333,7 +1350,11 @@
                                               NSWindowStyleMaskResizable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskBorderless |
                                               NSWindowStyleMaskNonactivatingPanel;
          NSUInteger currentStyle = [self styleMask];
@@ -106,7 +222,7 @@ Upstream: not sent.
  
          self.preventsAppActivation = wf->prevents_app_activation;
  
-@@ -1376,6 +1386,8 @@
+@@ -1376,6 +1397,8 @@
          }
  
          resizable = wf->resizable;
@@ -115,38 +231,73 @@ Upstream: not sent.
          [self adjustFeaturesForState];
          [self setHasShadow:wf->shadow];
      }
-@@ -2365,6 +2377,12 @@
+@@ -2312,7 +2335,7 @@
+     {
+         savedContentMinSize = minSize;
+         savedContentMaxSize = maxSize;
+-        if (![self preventResizing])
++        if (![self fixedGameInSpace] && ![self preventResizing])
+         {
+             [self setContentMinSize:minSize];
+             [self setContentMaxSize:maxSize];
+@@ -2363,6 +2386,12 @@
+         event->window_frame_changed.skip_size_move_loop = skipSizeMove;
+         [queue postEvent:event];
          macdrv_release_event(event);
-     }
- 
-+    - (BOOL) usesFreeWindowedCursor
-+    {
-+        return nativeGameWindow && native_game_window_free_cursor && !fullscreen &&
-+               !enteringFullScreen && !([self styleMask] & NSWindowStyleMaskFullScreen);
 +    }
 +
++    - (BOOL) usesFreeWindowedCursor
++    {
++        return nativeGameWindow && native_game_window_free_cursor &&
++               (enteringFullScreen || exitingFullScreen || (!fullscreen && !([self styleMask] & NSWindowStyleMaskFullScreen)));
+     }
+ 
      - (void) updateForCursorClipping
+@@ -3161,6 +3190,9 @@
      {
-         [self adjustFeaturesForState];
-@@ -3250,6 +3268,9 @@
+         macdrv_query* query;
+         NSSize size;
++
++        /* A fixed game's windowed track size does not describe the Space. */
++        if (nativeGameWindow && !resizable) return proposedSize;
+ 
+         query = macdrv_create_query();
+         query->type = QUERY_MIN_MAX_INFO;
+@@ -3241,6 +3273,7 @@
+     {
+         enteringFullScreen = FALSE;
+         enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
++        if ([self isKeyWindow]) [[WineApplicationController sharedController] updateGameCursorClipForWindow:self];
+         if (pendingOrderOut)
+             [self doOrderOut];
+     }
+@@ -3250,6 +3283,8 @@
          exitingFullScreen = FALSE;
          [self setFrameAndWineFrame:nonFullscreenFrame];
          [self windowDidResize:nil];
 +        if (nativeGameWindow) [self adjustFeaturesForState];
-+        if ([self usesFreeWindowedCursor])
-+            [[WineApplicationController sharedController] stopClippingCursor];
++        if ([self isKeyWindow]) [[WineApplicationController sharedController] updateGameCursorClipForWindow:self];
          if (pendingOrderOut)
              [self doOrderOut];
      }
-@@ -3258,6 +3279,7 @@
+@@ -3258,6 +3293,8 @@
      {
          enteringFullScreen = FALSE;
          enteredFullScreenTime = 0;
 +        if (nativeGameWindow) [self adjustFeaturesForState];
++        if ([self isKeyWindow]) [[WineApplicationController sharedController] updateGameCursorClipForWindow:self];
          if (pendingOrderOut)
              [self doOrderOut];
      }
-@@ -3346,6 +3368,9 @@
+@@ -3265,6 +3302,7 @@
+     - (void) windowDidFailToExitFullScreen:(NSWindow*)window
+     {
+         exitingFullScreen = FALSE;
++        if ([self isKeyWindow]) [[WineApplicationController sharedController] updateGameCursorClipForWindow:self];
+         [self windowDidResize:nil];
+         if (pendingOrderOut)
+             [self doOrderOut];
+@@ -3346,6 +3384,9 @@
  
      - (BOOL) windowShouldZoom:(NSWindow*)window toFrame:(NSRect)newFrame
      {
@@ -156,7 +307,7 @@ Upstream: not sent.
          if (maximized)
          {
              macdrv_event* event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
-@@ -3387,6 +3412,7 @@
+@@ -3387,11 +3428,13 @@
      {
          enteringFullScreen = TRUE;
          nonFullscreenFrame = self.wine_fractionalFrame;
@@ -164,6 +315,12 @@ Upstream: not sent.
      }
  
      - (void) windowWillExitFullScreen:(NSNotification*)notification
+     {
+         exitingFullScreen = TRUE;
++        if ([self isKeyWindow]) [[WineApplicationController sharedController] updateGameCursorClipForWindow:self];
+         [self postWindowFrameChanged:nonFullscreenFrame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
+     }
+ 
 --- a/dlls/winemac.drv/macdrv_cocoa.h
 +++ b/dlls/winemac.drv/macdrv_cocoa.h
 @@ -141,6 +141,8 @@
@@ -185,7 +342,7 @@ Upstream: not sent.
  struct macdrv_window_state {
 --- a/dlls/winemac.drv/macdrv_main.c
 +++ b/dlls/winemac.drv/macdrv_main.c
-@@ -57,6 +57,8 @@
+@@ -56,6 +56,8 @@
  bool allow_immovable_windows = true;
  bool use_confinement_cursor_clipping = true;
  bool cursor_clipping_locks_windows = true;
@@ -194,7 +351,7 @@ Upstream: not sent.
  bool use_precise_scrolling = true;
  int gl_surface_mode = GL_SURFACE_IN_FRONT_OPAQUE;
  bool retina_enabled = false;
-@@ -373,6 +375,13 @@
+@@ -368,6 +370,13 @@
      if (!get_config_key(hkey, appkey, "UseConfinementCursorClipping", buffer, sizeof(buffer)))
          use_confinement_cursor_clipping = IS_OPTION_TRUE(buffer[0]);
  
@@ -208,32 +365,40 @@ Upstream: not sent.
      if (!get_config_key(hkey, appkey, "CursorClippingLocksWindows", buffer, sizeof(buffer)))
          cursor_clipping_locks_windows = IS_OPTION_TRUE(buffer[0]);
  
+--- a/dlls/winemac.drv/mouse.c
++++ b/dlls/winemac.drv/mouse.c
+@@ -665,7 +665,9 @@
+ 
+     TRACE("%s %u\n", wine_dbgstr_rect(clip), reset);
+ 
+-    if (reset) return TRUE;
++    /* The server resets its clip on a foreground change. Do not replay a
++     * request which Wine has released the next time this game enters a Space. */
++    if (reset) return !native_game_window_free_cursor || macdrv_clip_cursor(CGRectInfinite);
+ 
+     if (clip)
+     {
 --- a/dlls/winemac.drv/window.c
 +++ b/dlls/winemac.drv/window.c
-@@ -135,6 +135,7 @@
- static struct macdrv_window_features get_cocoa_window_features(struct macdrv_win_data *data, DWORD style, DWORD ex_style)
- {
-     struct macdrv_window_features wf = {0};
-+    const DWORD game_frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
- 
-     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
-     if (EqualRect(&data->rects.window, &data->rects.visible) &&
-@@ -147,7 +148,13 @@
+@@ -127,7 +127,16 @@
          return wf;
      }
  
 -    return get_window_features_for_style(style, ex_style, data->shaped);
 +    wf = get_window_features_for_style(style, ex_style, data->shaped);
-+    if (native_game_window && !data->fullscreen && wf.title_bar && !EqualRect(&data->rects.window, &data->rects.client) &&
-+        (style & (game_frame | WS_POPUP | WS_CHILD)) == game_frame &&
-+        !(ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_DLGMODALFRAME)) &&
-+        !NtUserGetWindowRelative(data->hwnd, GW_OWNER))
-+        wf.native_game_window = TRUE;
++    if (native_game_window)
++    {
++        const DWORD frame = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
++        wf.native_game_window = !data->fullscreen && wf.title_bar && !EqualRect(&data->rects.window, &data->rects.client) &&
++                                (style & (frame | WS_POPUP | WS_CHILD)) == frame &&
++                                !(ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_DLGMODALFRAME)) &&
++                                !NtUserGetWindowRelative(data->hwnd, GW_OWNER);
++    }
 +    return wf;
  }
  
  
-@@ -2123,7 +2130,7 @@
+@@ -2090,7 +2099,7 @@
  void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                               const struct window_rects *new_rects, struct window_surface *surface)
  {
@@ -242,17 +407,17 @@ Upstream: not sent.
      struct macdrv_thread_data *thread_data;
      struct macdrv_win_data *data;
      unsigned int new_style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
-@@ -2169,6 +2176,9 @@
-         if ((swp_flags & SWP_HIDEWINDOW) && !(new_style & WS_VISIBLE))
+@@ -2137,6 +2146,9 @@
              hide_window(data);
      }
-+
+ 
 +    was_fullscreen = data->fullscreen;
 +    data->fullscreen = fullscreen;
- 
++
      /* check if we are currently processing an event relevant to this window */
      if (!thread_data || !thread_data->current_event ||
-@@ -2199,11 +2209,10 @@
+         !data->cocoa_window || thread_data->current_event->window != data->cocoa_window ||
+@@ -2166,11 +2178,10 @@
       * content view's new bounds rather than the ones it is about to leave */
      update_remote_layer_frames(data);
  
@@ -265,3 +430,21 @@ Upstream: not sent.
      }
  
      release_win_data(data);
+Offer an AppKit fullscreen Space for an ordinary decorated game window
+
+Set NativeGameWindow to y in the game's AppDefaults Mac Driver key to
+enable fullscreen, or free to also release the cursor in windowed mode.
+The setting defaults to off. Windows with their own frames or fullscreen
+mode retain their existing policy.
+
+Keep Win32 size and zoom restrictions in windowed mode. Take the size
+AppKit proposes in a Space for a fixed-size game and restore its previous
+client size on exit. In free mode defer a pending ClipCursor request until
+the key window enters the Space. Keep the requested Win32 rectangle across
+native transitions and honor a later release or foreground reset.
+
+tests/native-window covers eligibility, size constraints, zoom and pending
+cursor requests. A fixed-size Win32 probe also ran in a native Space.
+
+Upstream: not sent.
+
