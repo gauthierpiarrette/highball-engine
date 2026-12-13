@@ -1,0 +1,154 @@
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -152,6 +152,7 @@
+ extern void macdrv_SetParent(HWND hwnd, HWND parent, HWND old_parent);
+ extern void macdrv_SetWindowRgn(HWND hwnd, HRGN hrgn, BOOL redraw);
+ extern void macdrv_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style);
++extern bool native_steam_library_window;
+ extern void macdrv_SetWindowText(HWND hwnd, LPCWSTR text);
+ extern UINT macdrv_ShowWindow(HWND hwnd, INT cmd, RECT *rect, UINT swp);
+ extern LRESULT macdrv_SysCommand(HWND hwnd, WPARAM wparam, LPARAM lparam, const POINT *pos);
+@@ -199,6 +200,7 @@
+     unsigned int        ulw_layered : 1;        /* has UpdateLayeredWindow() been called for window? */
+     unsigned int        per_pixel_alpha : 1;    /* is window using per-pixel alpha? */
+     unsigned int        minimized : 1;          /* is window minimized? */
++    unsigned int        steam_library_frame : 1;    /* current title selects the AppKit frame */
+     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
+     unsigned int        remote_swapchain : 1;   /* Highball: renders into a layer hosted by the root's owner (another process) */
+ 
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -53,6 +53,7 @@
+ bool left_command_is_ctrl = false;
+ bool right_command_is_ctrl = false;
+ BOOL allow_software_rendering = FALSE;
++bool native_steam_library_window;
+ bool allow_immovable_windows = true;
+ bool use_confinement_cursor_clipping = true;
+ bool cursor_clipping_locks_windows = true;
+@@ -285,6 +286,7 @@
+ {
+     static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
+     WCHAR buffer[MAX_PATH + 16], *p, *appname;
++    static const WCHAR helperW[] = {'s','t','e','a','m','w','e','b','h','e','l','p','e','r','.','e','x','e',0};
+     HKEY hkey, appkey = 0;
+     DWORD len;
+ 
+@@ -365,6 +367,9 @@
+     if (!get_config_key(hkey, appkey, "AllowImmovableWindows", buffer, sizeof(buffer)))
+         allow_immovable_windows = IS_OPTION_TRUE(buffer[0]);
+ 
++    if (!wcsicmp(appname, helperW) && !get_config_key(0, appkey, "NativeSteamLibraryWindow", buffer, sizeof(buffer)))
++        native_steam_library_window = IS_OPTION_TRUE(buffer[0]);
++
+     if (!get_config_key(hkey, appkey, "UseConfinementCursorClipping", buffer, sizeof(buffer)))
+         use_confinement_cursor_clipping = IS_OPTION_TRUE(buffer[0]);
+ 
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -110,6 +110,25 @@
+     return wf;
+ }
+ 
++/* Steam draws its own frame across the entire Win32 client area. Give its
++ * main window an AppKit frame so macOS can manage it as a regular window. */
++static BOOL is_main_steam_window(HWND hwnd, DWORD style, DWORD ex_style)
++{
++    static const WCHAR steamW[] = {'S','t','e','a','m',0};
++    static const WCHAR sdlW[] = {'S','D','L','_','a','p','p',0};
++    const DWORD frame = WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
++    WCHAR class[32], title[ARRAY_SIZE(steamW) + 1];
++    UNICODE_STRING class_name = { .Buffer = class, .MaximumLength = sizeof(class) };
++
++    if (!native_steam_library_window || (style & (frame | WS_CHILD)) != frame ||
++        !(ex_style & WS_EX_APPWINDOW) || (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_DLGMODALFRAME)) ||
++        NtUserGetWindowRelative(hwnd, GW_OWNER)) return FALSE;
++
++    return NtUserGetClassName(hwnd, FALSE, &class_name) && !wcscmp(class, sdlW) &&
++           NtUserInternalGetWindowText(hwnd, title, ARRAY_SIZE(title)) == ARRAY_SIZE(steamW) - 1 &&
++           !wcscmp(title, steamW);
++}
++
+ /***********************************************************************
+  *              get_cocoa_window_features
+  */
+@@ -118,7 +137,9 @@
+     struct macdrv_window_features wf = {0};
+ 
+     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
+-    if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
++    data->steam_library_frame = !data->shaped && EqualRect(&data->rects.window, &data->rects.visible) &&
++                               is_main_steam_window(data->hwnd, style, ex_style);
++    if (!data->steam_library_frame && EqualRect(&data->rects.window, &data->rects.visible)) return wf;
+ 
+     /* CrossOver Hack #16933 */
+     if (is_main_quicken_window(data->hwnd))
+@@ -800,7 +821,15 @@
+     }
+     return data;
+ }
++
+ 
++static void send_cocoa_window_frame(struct macdrv_win_data *data, CGRect frame)
++{
++    constrain_window_frame(&frame.origin, &frame.size);
++    if (frame.size.width < 1 || frame.size.height < 1)
++        frame.size.width = frame.size.height = 1;
++    macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
++}
+ 
+ /***********************************************************************
+  *              sync_window_position
+@@ -815,11 +844,7 @@
+     {
+         if (data->minimized) return;
+ 
+-        constrain_window_frame(&frame.origin, &frame.size);
+-        if (frame.size.width < 1 || frame.size.height < 1)
+-            frame.size.width = frame.size.height = 1;
+-
+-        macdrv_set_cocoa_window_frame(data->cocoa_window, &frame);
++        send_cocoa_window_frame(data, frame);
+     }
+ 
+     if (old_rects &&
+@@ -1560,7 +1585,24 @@
+     TRACE("%p, %s\n", hwnd, debugstr_w(text));
+ 
+     if ((win = macdrv_get_cocoa_window(hwnd, FALSE)))
++    {
+         macdrv_set_cocoa_window_title(win, text, wcslen(text));
++        if (native_steam_library_window)
++        {
++            struct macdrv_win_data *data = get_win_data(hwnd);
++            if (data && data->cocoa_window)
++            {
++                BOOL previous_frame = data->steam_library_frame;
++                struct macdrv_window_features wf = get_cocoa_window_features(data, NtUserGetWindowLongW(hwnd, GWL_STYLE),
++                                                                            NtUserGetWindowLongW(hwnd, GWL_EXSTYLE));
++                macdrv_set_cocoa_window_features(data->cocoa_window, &wf);
++                /* AppKit's outer frame changed, Wine's content rectangle did not. */
++                if (previous_frame != data->steam_library_frame && !data->minimized)
++                    send_cocoa_window_frame(data, cgrect_from_rect(data->rects.visible));
++            }
++            release_win_data(data);
++        }
++    }
+ }
+ 
+ 
+Make the native Steam library frame optional on macOS
+
+Set NativeSteamLibraryWindow=y in the steamwebhelper.exe AppDefaults
+Mac Driver key and restart Steam to add an AppKit frame to the library.
+Steam keeps its own controls inside the native title bar.
+
+Match the exact Steam title, SDL_app class, app-window and frame styles,
+and absence of an owner. When a change of title adds or removes the frame,
+send AppKit the original Win32 content rectangle under the new style.
+
+tests/steam-library-frame checks the default, the opt-in, auxiliary
+windows and the content rectangle on both title changes.
+
+Upstream: not sent.
+
