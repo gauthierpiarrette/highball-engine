@@ -179,16 +179,18 @@
          window->_lastDisplayTime = [[NSDate distantPast] timeIntervalSinceReferenceDate];
  
          [window registerForDraggedTypes:@[(NSString*)kUTTypeData, (NSString*)kUTTypeContent]];
-@@ -1256,10 +1261,17 @@
+@@ -1254,12 +1259,19 @@
+         [latentParentWindow release];
+         [contentViewMaskLayer release];
          [super dealloc];
-     }
- 
++    }
++
 +    - (BOOL) fixedGameInSpace
 +    {
 +        return nativeGameWindow && !resizable &&
 +               (enteringFullScreen || ([self styleMask] & NSWindowStyleMaskFullScreen));
-+    }
-+
+     }
+ 
      - (BOOL) preventResizing
      {
          BOOL preventForClipping = cursor_clipping_locks_windows && [[WineApplicationController sharedController] clippingCursor];
@@ -231,7 +233,17 @@
          [self adjustFeaturesForState];
          [self setHasShadow:wf->shadow];
      }
-@@ -2312,7 +2335,7 @@
+@@ -1439,6 +1462,9 @@
+     {
+         macdrv_query* query = macdrv_create_query();
+         query->type = QUERY_RESIZE_START;
++        /* AppKit sends a live resize even when entering a Space. A free-mode
++         * game is already unclipped while windowed and needs its request there. */
++        query->resize_preserve_clip = nativeGameWindow && native_game_window_free_cursor;
+         query->window = (macdrv_window)[self retain];
+ 
+         [self.queue query:query timeout:0.3];
+@@ -2312,7 +2338,7 @@
      {
          savedContentMinSize = minSize;
          savedContentMaxSize = maxSize;
@@ -240,7 +252,7 @@
          {
              [self setContentMinSize:minSize];
              [self setContentMaxSize:maxSize];
-@@ -2363,6 +2386,12 @@
+@@ -2363,6 +2389,12 @@
          event->window_frame_changed.skip_size_move_loop = skipSizeMove;
          [queue postEvent:event];
          macdrv_release_event(event);
@@ -253,17 +265,17 @@
      }
  
      - (void) updateForCursorClipping
-@@ -3161,6 +3190,9 @@
-     {
+@@ -3162,6 +3194,9 @@
          macdrv_query* query;
          NSSize size;
-+
+ 
 +        /* A fixed game's windowed track size does not describe the Space. */
 +        if (nativeGameWindow && !resizable) return proposedSize;
- 
++
          query = macdrv_create_query();
          query->type = QUERY_MIN_MAX_INFO;
-@@ -3241,6 +3273,7 @@
+         query->window = (macdrv_window)[self retain];
+@@ -3241,6 +3276,7 @@
      {
          enteringFullScreen = FALSE;
          enteredFullScreenTime = [[NSProcessInfo processInfo] systemUptime];
@@ -271,7 +283,7 @@
          if (pendingOrderOut)
              [self doOrderOut];
      }
-@@ -3250,6 +3283,8 @@
+@@ -3250,6 +3286,8 @@
          exitingFullScreen = FALSE;
          [self setFrameAndWineFrame:nonFullscreenFrame];
          [self windowDidResize:nil];
@@ -280,7 +292,7 @@
          if (pendingOrderOut)
              [self doOrderOut];
      }
-@@ -3258,6 +3293,8 @@
+@@ -3258,6 +3296,8 @@
      {
          enteringFullScreen = FALSE;
          enteredFullScreenTime = 0;
@@ -289,7 +301,7 @@
          if (pendingOrderOut)
              [self doOrderOut];
      }
-@@ -3265,6 +3302,7 @@
+@@ -3265,6 +3305,7 @@
      - (void) windowDidFailToExitFullScreen:(NSWindow*)window
      {
          exitingFullScreen = FALSE;
@@ -297,7 +309,7 @@
          [self windowDidResize:nil];
          if (pendingOrderOut)
              [self doOrderOut];
-@@ -3346,6 +3384,9 @@
+@@ -3346,6 +3387,9 @@
  
      - (BOOL) windowShouldZoom:(NSWindow*)window toFrame:(NSRect)newFrame
      {
@@ -307,7 +319,7 @@
          if (maximized)
          {
              macdrv_event* event = macdrv_create_event(WINDOW_RESTORE_REQUESTED, self);
-@@ -3387,11 +3428,13 @@
+@@ -3387,11 +3431,13 @@
      {
          enteringFullScreen = TRUE;
          nonFullscreenFrame = self.wine_fractionalFrame;
@@ -321,6 +333,28 @@
          [self postWindowFrameChanged:nonFullscreenFrame fullscreen:FALSE resizing:FALSE skipSizeMove:FALSE];
      }
  
+--- a/dlls/winemac.drv/event.c
++++ b/dlls/winemac.drv/event.c
+@@ -356,7 +356,7 @@
+             break;
+         case QUERY_RESIZE_START:
+             TRACE("QUERY_RESIZE_START\n");
+-            success = query_resize_start(hwnd);
++            success = query_resize_start(hwnd, query->resize_preserve_clip);
+             break;
+         case QUERY_MIN_MAX_INFO:
+             TRACE("QUERY_MIN_MAX_INFO\n");
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -254,7 +254,7 @@
+ extern void macdrv_window_drag_end(HWND hwnd);
+ extern void macdrv_reassert_window_position(HWND hwnd);
+ extern BOOL query_resize_size(HWND hwnd, macdrv_query *query);
+-extern BOOL query_resize_start(HWND hwnd);
++extern BOOL query_resize_start(HWND hwnd, BOOL preserve_clip);
+ extern BOOL query_min_max_info(HWND hwnd);
+ 
+ extern void macdrv_mouse_button(HWND hwnd, const macdrv_event *event);
 --- a/dlls/winemac.drv/macdrv_cocoa.h
 +++ b/dlls/winemac.drv/macdrv_cocoa.h
 @@ -141,6 +141,8 @@
@@ -332,7 +366,15 @@
  extern bool use_precise_scrolling;
  extern int gl_surface_mode;
  extern CFDictionaryRef localized_strings;
-@@ -509,6 +511,7 @@
+@@ -472,6 +474,7 @@
+             unsigned int    from_left : 1;
+             unsigned int    from_top : 1;
+         }                                           resize_size;
++        bool                                        resize_preserve_clip;
+     };
+ } macdrv_query;
+ 
+@@ -509,6 +512,7 @@
      unsigned int    utility:1;
      unsigned int    shadow:1;
      unsigned int    prevents_app_activation:1;
@@ -430,6 +472,20 @@
      }
  
      release_win_data(data);
+@@ -2653,11 +2664,11 @@
+  *
+  * Handler for QUERY_RESIZE_START query.
+  */
+-BOOL query_resize_start(HWND hwnd)
++BOOL query_resize_start(HWND hwnd, BOOL preserve_clip)
+ {
+     TRACE("hwnd %p\n", hwnd);
+ 
+-    NtUserClipCursor(NULL);
++    if (!preserve_clip) NtUserClipCursor(NULL);
+ 
+     sync_window_min_max_info(hwnd);
+     send_message(hwnd, WM_ENTERSIZEMOVE, 0, 0);
 Offer an AppKit fullscreen Space for an ordinary decorated game window
 
 Set NativeGameWindow to y in the game's AppDefaults Mac Driver key to
