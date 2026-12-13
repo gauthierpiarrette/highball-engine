@@ -4,6 +4,8 @@ Applied in lexical order on top of the pinned CrossOver 26.3 Wine source (`input
 line (`x64-crossover26.3-r*`). Most files start with a header stating what the patch fixes, how it was verified, and
 where it stands upstream. A patch that upstream ships is deleted here in the same change that bumps the pinned source.
 
+Patch [0038](0038-winemac-frame-steam-library.patch) adds an optional AppKit title bar around the Steam library. Steam keeps its own controls. See the [per-executable registry setting and tests](../tests/steam-library-frame/README.md).
+
 ## At a glance
 
 Kinds are explained in the [top-level README](../README.md#patches-at-a-glance). None of these has been sent to WineHQ
