@@ -51,6 +51,7 @@ Kinds are explained in the [top-level README](../README.md#patches-at-a-glance).
 | `0064` gdi32-d3dkmt-set-process-scheduling-priority-class | Steam's client service ended on an unimplemented import, Steam's main loop stalled and the game froze when its overlay opened. | the Steam overlay | general | the Intel line's 0030 |
 | `0065` ntdll-server-msync-on-the-arm64-line | The arm64 line had no msync, so a bottle's msync setting did nothing and every wait went to wineserver; Forza Horizon 6 showed Low Streaming Bandwidth above 200 km/h. | every arm64 bottle in practice (msync is Highball's default sync; WINEMSYNC=1) | macOS | CrossOver 26.3.0's msync (Marc-Aurel Zent, LGPL-2.1 or later, the tarball in `inputs.json`), ported to inproc sync; server protocol 963 |
 | `0066` winemac-macdrv-functions-for-dxmt | winemac.so did not export `macdrv_functions`, so DXMT could not create its Metal view and every swapchain failed. | DXMT on this line | Highball | the table CrossOver's tree exports, written for 11.18; not for WineHQ |
+| `0069` ntdll-arm64ec-suspend-resumes-host-code | A thread suspended while a PE module had it in macOS code (D3DMetal calling Metal) was resumed in the emulator at that address, which ended in a page fault on execute in the dyld shared cache; Forza Horizon 6 on D3DMetal crashed this way at world load. | ARM64EC PE modules that call host code directly (D3DMetal), with a program that suspends threads | macOS | not sent |
 
 ## Details
 
@@ -498,3 +499,25 @@ The patch is not enough to ship DXMT here. An engine also needs DXMT's `aarch64-
 `renderers/dxmt`, `winemetal.dll` where a prefix gets its placeholder (Wine 11 does not load a builtin that has no file
 in `system32`), and, in this engine layout, an rpath from `winemetal.so` to `engine/lib/wine/aarch64-unix`
 (`@loader_path/../../../../engine/lib/wine/aarch64-unix`) so it finds `winemac.so` and `ntdll.so`.
+
+### Suspending a thread in host code (0069)
+
+D3DMetal's ARM64EC code calls Metal itself, so a thread can be inside macOS code (for example waiting in the kernel
+while Metal compiles a pipeline) with no syscall frame and with a pc outside the ARM64EC code map. When another thread
+suspends it, `usr1_handler` saves that pc and, on resume, `restore_context` treats every pc outside the map as x64
+code and resumes the thread in the emulator. The emulator then runs macOS code as x86-64: "page fault on execute
+access" at an address in the dyld shared cache (`kevent_id+8` in Forza Horizon 6's minidump, under
+`_dispatch_sync_f_slow` in `MTLCompilerScheduler::buildRequest`). `0069` resumes such a thread natively when it was not
+in the emulator (`InSimulation` 0) and its pc did not change while it was suspended; a context set in the meantime is
+restored as before.
+
+Tested on an M5 Max, macOS 27.2, 2026-12-14, with `ntdll.so` built from this change on the 11.23 port of the series
+(`arm64-kk-wine11.23-r1` with D3DMetal from `0068`, its own FEX); the handler is the same in 11.18 and the patch
+applies after `0066`, the full 11.18 build is CI's:
+
+- `tests/arm64ec-suspend/suspend-in-host-code.c` (x86-64), 10 s runs: with the engine's `ntdll.so` both runs ended in
+  "page fault on execute access to 000000019830893C" (and `...B45C`); with this change three runs suspended and resumed
+  the rendering thread about 7,200 times each (nearly every time inside macOS code), about 1,200 frames presented, no
+  fault.
+- Forza Horizon 6 on D3DMetal: crashed (FHE21) at world load twice in the same place before; with this change it
+  loads and plays.
