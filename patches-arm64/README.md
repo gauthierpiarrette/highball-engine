@@ -4,6 +4,8 @@ Applied in lexical order on top of upstream Wine 11.18 (`inputs-arm64.json`) by 
 x86-64 and x86 code ([`fex/`](../fex/)), vkd3d-proton and DXVK draw Direct3D 12, 11 and 10 through MoltenVK
 ([`renderers-arm64/`](../renderers-arm64/), [`moltenvk-arm64/`](../moltenvk-arm64/)). DXMT is not shipped on this
 line yet: `0066` adds the Mac driver's Metal glue it needs (`macdrv_functions`), the engine does not bundle it.
+Apple's D3DMetal can run here too, from the user's own GPTK copy: `0068` completes that table
+([`renderers-arm64/d3dmetal-gptk/`](../renderers-arm64/d3dmetal-gptk/)).
 
 The numbers do not match the Intel line's. This series started on 2026-10-05, when `patches/` ended at 0016, with
 0003 (the same file as the Intel line's 0003) and its own 0018 and 0019, and later patches took the next free number
@@ -51,6 +53,7 @@ Kinds are explained in the [top-level README](../README.md#patches-at-a-glance).
 | `0064` gdi32-d3dkmt-set-process-scheduling-priority-class | Steam's client service ended on an unimplemented import, Steam's main loop stalled and the game froze when its overlay opened. | the Steam overlay | general | the Intel line's 0030 |
 | `0065` ntdll-server-msync-on-the-arm64-line | The arm64 line had no msync, so a bottle's msync setting did nothing and every wait went to wineserver; Forza Horizon 6 showed Low Streaming Bandwidth above 200 km/h. | every arm64 bottle in practice (msync is Highball's default sync; WINEMSYNC=1) | macOS | CrossOver 26.3.0's msync (Marc-Aurel Zent, LGPL-2.1 or later, the tarball in `inputs.json`), ported to inproc sync; server protocol 963 |
 | `0066` winemac-macdrv-functions-for-dxmt | winemac.so did not export `macdrv_functions`, so DXMT could not create its Metal view and every swapchain failed. | DXMT on this line | Highball | the table CrossOver's tree exports, written for 11.18; not for WineHQ |
+| `0068` winemac-macdrv-functions-for-d3dmetal | Apple's D3DMetal reads CrossOver's full 24-entry `macdrv_functions` table; with only `0066`'s 10 entries a window swapchain on D3DMetal jumped to address 0. | D3DMetal (GPTK 4.0b4) on this line, under FEX | Highball | the rest of CrossOver's table, written for 11.18; not for WineHQ |
 
 ## Details
 
@@ -498,3 +501,38 @@ The patch is not enough to ship DXMT here. An engine also needs DXMT's `aarch64-
 `renderers/dxmt`, `winemetal.dll` where a prefix gets its placeholder (Wine 11 does not load a builtin that has no file
 in `system32`), and, in this engine layout, an rpath from `winemetal.so` to `engine/lib/wine/aarch64-unix`
 (`@loader_path/../../../../engine/lib/wine/aarch64-unix`) so it finds `winemac.so` and `ntdll.so`.
+
+### macdrv_functions for D3DMetal (0068)
+
+Apple's D3DMetal (Game Porting Toolkit 4.0b4, the ARM64X build in `redist/lib`) finds `macdrv_functions` with
+`dlsym(RTLD_DEFAULT, ...)` and uses all 24 entries of CrossOver's table (192 bytes), not only the 10 DXMT reads. With
+`0066` alone, offscreen D3D12 work runs, but a program that creates a swapchain for a window ends in a page fault on
+execute at address 0 (a call through an entry the table does not have). `0068` fills the table: entry 0 is a no-op,
+entry 9 runs a block on the Cocoa main thread, entries 10-14 are the `Reg*A` calls done with `NtOpenKeyEx`,
+`NtCreateKey`, `NtQueryValueKey` and `NtSetValueKey`, entries 15-23 the user32 calls D3DMetal makes (monitors, window
+rects and styles, system metrics) through their `NtUser*` calls.
+`get_win_data` now returns CrossOver's 120-byte struct; its first four fields are the ones DXMT reads and keep their
+places.
+
+Tested on an M5 Max, macOS 27.2, 2026-12-14, with `winemac.so` built from this change on the 11.23 port of the series
+(`arm64-kk-wine11.23-r1`); on 11.18 the patch applies after `0066` and its files compile, the full 11.18 build is CI's:
+
+- D3DMetal: `renderers-arm64/d3dmetal-gptk/install-into-engine.sh` into a copy of the `arm64-kk-wine11.23-r1` engine
+  (its own FEX), `tests/dxmt-metalview/d3d11win.c` built for x86-64: device and swapchain created on D3DMetal's adapter,
+  626 frames presented in 5 s, none failed; with the r1 release's `winemac.so` (`0066` only) the same run ended in
+  "page fault on execute access to 0000000000000000". A D3D12 rendering probe (x86-64, offscreen) passed with both.
+- DXMT, to check `0066` still works: the same engine with DXMT's `aarch64-windows` and `winemetal.so` in place, a
+  D3D11 swapchain program for arm64 presented 120 frames without a failure with this `winemac.so` and with the r1
+  release's.
+
+The engine does not ship D3DMetal, and the patch does not need it: Apple's files come from the user's own GPTK copy.
+`install-into-engine.sh` puts them into an engine. Three things the bring-up showed:
+
+- D3DMetal's Unix side ships as one `libd3dshared.dylib` with `d3d12.so`, `dxgi.so`, `d3d11.so` and the others as
+  symlinks to it. They must stay symlinks: as copies each is its own image with its own state, and `d3d12` then
+  misses the Win32 table `dxgi` set up (a jump to 0), DLSS finds no device (`0xBAD00004`) and GPU fences time out.
+- The files go into the engine's `lib/wine`, not a `WINEDLLPATH` folder: Wine searches its own folders first, so its
+  own `d3d12` (vkd3d-proton) would load.
+- An x86-64 process on ARM64EC Wine finds a builtin DLL only through a `system32` placeholder, so the script copies
+  `nvngx.dll` (D3DMetal's DLSS-on-MetalFX) into a prefix when given one. DLSS still reports itself unavailable
+  (`0xBAD00004`) in the game tried; D3DMetal's own upscaler support was not looked at further.
