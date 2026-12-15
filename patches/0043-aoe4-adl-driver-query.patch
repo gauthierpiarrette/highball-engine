@@ -12,13 +12,6 @@ lookup of the bare name atiadlxx.dll, ntdll checks aoe_game_verified from
 Wine resolves only the private file under share/wine/aoe4/driver-compat.
 There is no change to the DLL search path, prefix or game files.
 
-With this patch, the game's own AGS 6.2 DLL returned success and reported
-driver version 99.19.02 in a D3DMetal probe. With the opt-in off or another
-executable name, it returned AGS_NO_AMD_DRIVER_INSTALLED. A child process
-could not load the module. In earlier game tests with the same Proton ADL,
-three launches reached the main menu without input. The game required
-21.20.01.14 and kept its Gen7 Only graphics class.
-
 Proton Makefile.in SHA-256: 5bf006b340d4e0da3e604116a2abd8036ebe17b97c0be26b67df4ceafb179017
 Proton atiadlxx_main.c SHA-256: 4338b5286c66e71d7a1d618823caf9b36643aed12bb1b191b6907ee91e20cb97
 Proton atiadlxx.spec SHA-256: c7c9d2b7619b5e3e2a8dcc212355e971b2178a7cdf4f7060e5fe8e0a691949c8
