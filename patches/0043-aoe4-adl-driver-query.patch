@@ -1,0 +1,2484 @@
+Wine: fix the graphics driver warning at Age of Empires IV startup
+
+AoE IV's native amd_ags_x64.dll (AGS 6.2) returns AGS_NO_AMD_DRIVER_INSTALLED
+when it cannot query atiadlxx.dll. Backport Proton's AMD Display Library
+unchanged from ValveSoftware/wine at 0be231deb686bc9c9dd15dae836baa5b3b02150e
+(LGPL-2.1-or-later).
+https://github.com/ValveSoftware/wine/tree/0be231deb686bc9c9dd15dae836baa5b3b02150e/dlls/atiadlxx
+
+Package the module outside Wine's global DLL directories. On a failed
+lookup of the bare name atiadlxx.dll, ntdll checks aoe_game_verified from
+0032. This reuses the same HB_AOE4=1 opt-in, Rosetta and executable checks.
+Wine resolves only the private file under share/wine/aoe4/driver-compat.
+There is no change to the DLL search path, prefix or game files.
+
+Proton Makefile.in SHA-256: 5bf006b340d4e0da3e604116a2abd8036ebe17b97c0be26b67df4ceafb179017
+Proton atiadlxx_main.c SHA-256: 4338b5286c66e71d7a1d618823caf9b36643aed12bb1b191b6907ee91e20cb97
+Proton atiadlxx.spec SHA-256: c7c9d2b7619b5e3e2a8dcc212355e971b2178a7cdf4f7060e5fe8e0a691949c8
+
+diff --git a/configure.ac b/configure.ac
+--- a/configure.ac
++++ b/configure.ac
+@@ -2490,6 +2490,7 @@
+ WINE_CONFIG_MAKEFILE(dlls/apphelp/tests)
+ WINE_CONFIG_MAKEFILE(dlls/appwiz.cpl)
+ WINE_CONFIG_MAKEFILE(dlls/appxdeploymentclient)
++WINE_CONFIG_MAKEFILE(dlls/atiadlxx)
+ WINE_CONFIG_MAKEFILE(dlls/atl)
+ WINE_CONFIG_MAKEFILE(dlls/atl/tests)
+ WINE_CONFIG_MAKEFILE(dlls/atl100)
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -22493,6 +22493,7 @@
+ wine_fn_config_makefile dlls/apphelp/tests enable_tests
+ wine_fn_config_makefile dlls/appwiz.cpl enable_appwiz_cpl
+ wine_fn_config_makefile dlls/appxdeploymentclient enable_appxdeploymentclient
++wine_fn_config_makefile dlls/atiadlxx enable_atiadlxx
+ wine_fn_config_makefile dlls/atl enable_atl
+ wine_fn_config_makefile dlls/atl/tests enable_tests
+ wine_fn_config_makefile dlls/atl100 enable_atl100
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1564,6 +1564,30 @@
+ BOOL aoe_game_verified; /* Remains false until the actual executable passes the build guard. */
+ #ifdef __x86_64__
+ extern NTSTATUS aoe_exception_context(void *args);
++
++/* Reuse 0032's verified game flag. Resolve this one file without adding
++ * its directory to any DLL search path or creating a prefix placeholder. */
++static NTSTATUS aoe_driver_path( void *args )
++{
++    struct aoe_driver_path_params *params = args;
++    char *path;
++    WCHAR *name;
++    NTSTATUS status;
++    size_t length;
++
++    if (!aoe_game_verified || !data_dir) return STATUS_DLL_NOT_FOUND;
++    path = build_path( data_dir, "aoe4/driver-compat/x86_64-windows/atiadlxx.dll" );
++    status = unix_to_nt_file_name( path, &name, FILE_OPEN );
++    free( path );
++    if (!status)
++    {
++        length = wcslen( name ) + 1;
++        if (length > params->capacity) status = STATUS_BUFFER_TOO_SMALL;
++        else memcpy( params->buffer, name, length * sizeof(WCHAR) );
++    }
++    free( name );
++    return status;
++}
+ #endif
+ static const unixlib_entry_t unix_call_funcs[] =
+ {
+@@ -1578,6 +1602,7 @@
+ #if defined(__x86_64__)
+     pe_module_loaded,
+     aoe_exception_context,
++    aoe_driver_path,
+ #endif
+ };
+
+@@ -1614,6 +1639,7 @@
+ #if defined(__x86_64__)
+     wow64_pe_module_loaded,
+     NULL, /* AoE IV is x64; no 32-bit software exception thunk. */
++    NULL, /* No 32-bit ADL compatibility resolver. */
+ #endif
+ };
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3752,6 +3752,26 @@
+
+     if (contains_path( name )) return status;
+
++#ifdef __x86_64__
++    /* The private ADL module has no prefix placeholder. Only a game
++     * verified by the Unix loader can resolve it after normal lookup. */
++    if (!wcsicmp( name, L"atiadlxx.dll" ))
++    {
++        struct aoe_driver_path_params params;
++
++        params.capacity = 32767;
++        if (!(params.buffer = RtlAllocateHeap( GetProcessHeap(), 0, params.capacity * sizeof(WCHAR) )))
++            return STATUS_NO_MEMORY;
++        if (!WINE_UNIX_CALL( unix_aoe_driver_path, &params ))
++        {
++            RtlInitUnicodeString( new_name, params.buffer );
++            if (!open_dll_file( new_name, pwm, mapping, image_info, id )) return STATUS_SUCCESS;
++            new_name->Buffer = NULL;
++        }
++        RtlFreeHeap( GetProcessHeap(), 0, params.buffer );
++    }
++#endif
++
+     /* CW HACK 20810: In Wow64/32-bit-bottle mode, 64-bit DLLs (like wow64*) won't be present in the prefix. */
+     if (!is_prefix_bootstrap && !wow64_using_32bit_prefix)
+     {
+diff --git a/dlls/ntdll/unixlib.h b/dlls/ntdll/unixlib.h
+--- a/dlls/ntdll/unixlib.h
++++ b/dlls/ntdll/unixlib.h
+@@ -72,6 +72,12 @@
+     void *end;
+ };
+
++struct aoe_driver_path_params
++{
++    WCHAR *buffer;
++    ULONG capacity; /* in WCHARs, including the terminator */
++};
++
+ enum ntdll_unix_funcs
+ {
+     unix_load_so_dll,
+@@ -85,6 +91,7 @@
+ #if defined(__x86_64__)
+     unix_pe_module_loaded,
+     unix_aoe_exception_context,
++    unix_aoe_driver_path,
+ #endif
+ };
+
+diff --git a/dlls/atiadlxx/Makefile.in b/dlls/atiadlxx/Makefile.in
+new file mode 100644
+--- /dev/null
++++ b/dlls/atiadlxx/Makefile.in
+@@ -0,0 +1,7 @@
++MODULE = atiadlxx.dll
++IMPORTS = user32 dxgi cfgmgr32
++
++EXTRADLLFLAGS = -mno-cygwin -Wb,--prefer-native
++
++SOURCES = \
++	atiadlxx_main.c
+diff --git a/dlls/atiadlxx/atiadlxx_main.c b/dlls/atiadlxx/atiadlxx_main.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/atiadlxx/atiadlxx_main.c
+@@ -0,0 +1,1180 @@
++/* Headers: https://github.com/GPUOpen-LibrariesAndSDKs/display-library */
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "objbase.h"
++#include "initguid.h"
++#include "wine/debug.h"
++#include "cfgmgr32.h"
++#include "devpkey.h"
++#include "ntddvdeo.h"
++#include "math.h"
++
++#include "dxgi1_6.h"
++
++#define MAX_GPUS 64
++#define VENDOR_AMD 0x1002
++
++#define ADL_OK                            0
++#define ADL_ERR                          -1
++#define ADL_ERR_INVALID_PARAM            -3
++#define ADL_ERR_INVALID_ADL_IDX          -5
++#define ADL_ERR_NOT_SUPPORTED            -8
++#define ADL_ERR_NULL_POINTER             -9
++#define ADL_ERR_INVALID_CALLBACK         -11
++
++#define ADL_DISPLAY_DISPLAYINFO_DISPLAYCONNECTED            0x00000001
++#define ADL_DISPLAY_DISPLAYINFO_DISPLAYMAPPED               0x00000002
++#define ADL_DISPLAY_DISPLAYINFO_MASK 0x31fff
++
++#define ADL_ASIC_DISCRETE    (1 << 0)
++#define ADL_ASIC_MASK        0xAF
++
++#define ADL_MAX_PATH 256
++
++enum ADLPlatForm
++{
++    GRAPHICS_PLATFORM_DESKTOP  = 0,
++    GRAPHICS_PLATFORM_MOBILE   = 1
++};
++#define GRAPHICS_PLATFORM_UNKNOWN -1
++
++
++WINE_DEFAULT_DEBUG_CHANNEL(atiadlxx);
++
++BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)
++{
++    TRACE("(%p, %lu, %p)\n", instance, reason, reserved);
++
++    switch (reason)
++    {
++    case DLL_PROCESS_ATTACH:
++        DisableThreadLibraryCalls(instance);
++        break;
++    }
++
++    return TRUE;
++}
++
++typedef void *(CALLBACK *ADL_MAIN_MALLOC_CALLBACK)(int);
++
++typedef struct ADLVersionsInfo
++{
++    char strDriverVer[ADL_MAX_PATH];
++    char strCatalystVersion[ADL_MAX_PATH];
++    char strCatalystWebLink[ADL_MAX_PATH];
++} ADLVersionsInfo, *LPADLVersionsInfo;
++
++typedef struct ADLVersionsInfoX2
++{
++    char strDriverVer[ADL_MAX_PATH];
++    char strCatalystVersion[ADL_MAX_PATH];
++    char strCrimsonVersion[ADL_MAX_PATH];
++    char strCatalystWebLink[ADL_MAX_PATH];
++} ADLVersionsInfoX2, *LPADLVersionsInfoX2;
++
++typedef struct ADLAdapterInfo {
++    int iSize;
++    int iAdapterIndex;
++    char strUDID[ADL_MAX_PATH];
++    int iBusNumber;
++    int iDeviceNumber;
++    int iFunctionNumber;
++    int iVendorID;
++    char strAdapterName[ADL_MAX_PATH];
++    char strDisplayName[ADL_MAX_PATH];
++    int iPresent;
++    int iExist;
++    char strDriverPath[ADL_MAX_PATH];
++    char strDriverPathExt[ADL_MAX_PATH];
++    char strPNPString[ADL_MAX_PATH];
++    int iOSDisplayIndex;
++} ADLAdapterInfo, *LPADLAdapterInfo;
++
++typedef struct ADLGraphicCoreInfo
++{
++    int iGCGen;
++
++    union
++    {
++        int iNumCUs;
++        int iNumWGPs;
++    };
++
++    union
++    {
++        int iNumPEsPerCU;
++        int iNumPEsPerWGP;
++    };
++
++    int iNumSIMDs;
++    int iNumROPs;
++    int iReserved[11];
++} ADLGraphicCoreInfo;
++
++typedef struct ADLDisplayID
++{
++    int iDisplayLogicalIndex;
++    int iDisplayPhysicalIndex;
++    int iDisplayLogicalAdapterIndex;
++    int iDisplayPhysicalAdapterIndex;
++} ADLDisplayID, *LPADLDisplayID;
++
++typedef struct ADLDisplayInfo
++{
++    ADLDisplayID displayID;
++    int  iDisplayControllerIndex;
++    char strDisplayName[ADL_MAX_PATH];
++    char strDisplayManufacturerName[ADL_MAX_PATH];
++    int  iDisplayType;
++    int  iDisplayOutputType;
++    int  iDisplayConnector;
++    int  iDisplayInfoMask;
++    int  iDisplayInfoValue;
++} ADLDisplayInfo, *LPADLDisplayInfo;
++
++typedef struct ADLCrossfireComb
++{
++    int iNumLinkAdapter;
++    int iAdaptLink[3];
++} ADLCrossfireComb;
++
++typedef struct ADLCrossfireInfo
++{
++  int iErrorCode;
++  int iState;
++  int iSupported;
++} ADLCrossfireInfo;
++
++typedef struct ADLMemoryInfo
++{
++    long long iMemorySize;
++    char strMemoryType[ADL_MAX_PATH];
++    long long iMemoryBandwidth;
++} ADLMemoryInfo, *LPADLMemoryInfo;
++
++typedef struct ADLDisplayTarget
++{
++    ADLDisplayID displayID;
++    int iDisplayMapIndex;
++    int iDisplayTargetMask;
++    int iDisplayTargetValue;
++} ADLDisplayTarget, *LPADLDisplayTarget;
++
++typedef struct ADLMode
++{
++    int iAdapterIndex;
++    ADLDisplayID displayID;
++    int iXPos;
++    int iYPos;
++    int iXRes;
++    int iYRes;
++    int iColourDepth;
++    float fRefreshRate;
++    int iOrientation;
++    int iModeFlag;
++    int iModeMask;
++    int iModeValue;
++} ADLMode, *LPADLMode;
++
++typedef struct ADLDisplayMap
++{
++    int iDisplayMapIndex;
++    ADLMode displayMode;
++    int iNumDisplayTarget;
++    int iFirstDisplayTargetArrayIndex;
++    int iDisplayMapMask;
++    int iDisplayMapValue;
++} ADLDisplayMap, *LPADLDisplayMap;
++
++#define ADL_MAX_DISPLAY_NAME 256
++
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB656           0x00000001
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB666           0x00000002
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB888           0x00000004
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB101010        0x00000008
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB161616        0x00000010
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB_RESERVED1    0x00000020
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB_RESERVED2    0x00000040
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB_RESERVED3    0x00000080
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_XRGB_BIAS101010  0x00000100
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_YCBCR444_8BPCC   0x00000200
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_YCBCR444_10BPCC  0x00000400
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_YCBCR444_12BPCC  0x00000800
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_YCBCR422_8BPCC   0x00001000
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_YCBCR422_10BPCC  0x00002000
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_YCBCR422_12BPCC  0x00004000
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_YCBCR420_8BPCC   0x00008000
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_YCBCR420_10BPCC  0x00010000
++#define ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_YCBCR420_12BPCC  0x00020000
++
++#define ADL_TF_sRGB           0x0001
++#define ADL_TF_BT709          0x0002
++#define ADL_TF_PQ2084         0x0004
++#define ADL_TF_PQ2084_INTERIM 0x0008
++#define ADL_TF_LINEAR_0_1     0x0010
++#define ADL_TF_LINEAR_0_125   0x0020
++#define ADL_TF_DOLBYVISION    0x0040
++#define ADL_TF_GAMMA_22       0x0080
++
++#define ADL_CS_sRGB           0x0001
++#define ADL_CS_BT601          0x0002
++#define ADL_CS_BT709          0x0004
++#define ADL_CS_BT2020         0x0008
++#define ADL_CS_ADOBE          0x0010
++#define ADL_CS_P3             0x0020
++#define ADL_CS_scRGB_MS_REF   0x0040
++#define ADL_CS_DISPLAY_NATIVE 0x0080
++#define ADL_CS_APP_CONTROL    0x0100
++#define ADL_CS_DOLBYVISION    0x0200
++
++typedef struct ADLDDCInfo2
++{
++    int ulSize;
++    int ulSupportsDDC;
++    int ulManufacturerID;
++    int ulProductID;
++    char cDisplayName[ADL_MAX_DISPLAY_NAME];
++    int ulMaxHResolution;
++    int ulMaxVResolution;
++    int ulMaxRefresh;
++    int ulPTMCx;
++    int ulPTMCy;
++    int ulPTMRefreshRate;
++    int ulDDCInfoFlag;
++    int bPackedPixelSupported;
++    int iPanelPixelFormat;
++    int ulSerialID;
++    int ulMinLuminanceData;
++    int ulAvgLuminanceData;
++    int ulMaxLuminanceData;
++    int iSupportedTransferFunction;
++    int iSupportedColorSpace;
++    int iNativeDisplayChromaticityRedX;
++    int iNativeDisplayChromaticityRedY;
++    int iNativeDisplayChromaticityGreenX;
++    int iNativeDisplayChromaticityGreenY;
++    int iNativeDisplayChromaticityBlueX;
++    int iNativeDisplayChromaticityBlueY;
++    int iNativeDisplayChromaticityWhitePointX;
++    int iNativeDisplayChromaticityWhitePointY;
++    int iDiffuseScreenReflectance;
++    int iSpecularScreenReflectance;
++    int iSupportedHDR;
++    int iFreesyncFlags;
++    int ulMinLuminanceNoDimmingData;
++    int ulMaxBacklightMaxLuminanceData;
++    int ulMinBacklightMaxLuminanceData;
++    int ulMaxBacklightMinLuminanceData;
++    int ulMinBacklightMinLuminanceData;
++    int ulScreenWidth;
++    int ulScreenHeight;
++    int iReserved[2];
++} ADLDDCInfo2;
++
++#define ADL_DL_MAX_MVPU_ADAPTERS   4
++
++typedef struct ADLAdapterLocation
++{
++    int iBus;
++    int iDevice;
++    int iFunction;
++} ADLAdapterLocation, ADLBdf;
++
++typedef struct ADLMVPUStatus
++{
++  int iSize;
++  int iActiveAdapterCount;
++  int iStatus;
++  ADLAdapterLocation aAdapterLocation[ADL_DL_MAX_MVPU_ADAPTERS];
++} ADLMVPUStatus;
++
++typedef struct ADLODClockSetting
++{
++    int iDefaultClock;
++    int iCurrentClock;
++    int iMaxClock;
++    int iMinClock;
++    int iRequestedClock;
++    int iStepClock;
++} ADLODClockSetting;
++
++#define ADL_DL_CLOCKINFO_FLAG_FULLSCREEN3DONLY   0x00000001
++#define ADL_DL_CLOCKINFO_FLAG_ALWAYSFULLSCREEN3D 0x00000002
++#define ADL_DL_CLOCKINFO_FLAG_VPURECOVERYREDUCED 0x00000004
++#define ADL_DL_CLOCKINFO_FLAG_THERMALPROTECTION  0x00000008
++typedef struct ADLAdapterODClockInfo
++{
++    int iSize;
++    int iFlags;
++    ADLODClockSetting sMemoryClock;
++    ADLODClockSetting sEngineClock;
++} ADLAdapterODClockInfo;
++
++typedef unsigned int ADL_D3DKMT_HANDLE;
++
++static const ADLVersionsInfo version = {
++    "99.19.02-230831a-396538C-AMD-Software-Adrenalin-Edition",
++    "",
++    "http://support.amd.com/drivers/xml/driver_09_us.xml",
++};
++
++static const ADLVersionsInfoX2 version2 = {
++    "99.19.02-230831a-396538C-AMD-Software-Adrenalin-Edition",
++    "",
++    "99.10.2",
++    "http://support.amd.com/drivers/xml/driver_09_us.xml",
++};
++
++static void ascii_from_unicode( char *dst, const WCHAR *src )
++{
++    while ((*dst++ = *src++))
++        ;
++}
++
++DEFINE_DEVPROPKEY(DEVPROPKEY_GPU_LUID, 0x60b193cb, 0x5276, 0x4d0f, 0x96, 0xfc, 0xf1, 0x73, 0xab, 0xad, 0x3e, 0xc6, 2);
++
++struct monitor
++{
++    UINT32 output_id;
++    int logical_adapter_index;
++    int physical_adapter_index;
++    char display_name[ADL_MAX_PATH];
++    DXGI_OUTPUT_DESC1 dxgi_output_desc;
++    BOOL found_dxgi_output;
++    DISPLAYCONFIG_SOURCE_MODE mode;
++    DISPLAYCONFIG_RATIONAL refresh_rate;
++    DISPLAYCONFIG_ROTATION rotation;
++};
++
++struct gpu
++{
++    LUID luid;
++    char device_string[256];
++    char device_path[256];
++    struct monitor *displays;
++    UINT32 vendor_id;
++    int display_count;
++    int adapter_count;
++    int first_adapter_index;
++    DXGI_ADAPTER_DESC1 dxgi_adapter_desc;
++};
++
++struct adapter
++{
++    struct gpu *gpu;
++    struct monitor *display;
++    UINT32 source_id;
++    char gdi_device_name[32];
++    char driver_path[256];
++    BOOL active;
++};
++
++typedef struct adl_context
++{
++    ADL_MAIN_MALLOC_CALLBACK malloc;
++
++    struct gpu *gpus;
++    int gpu_count;
++
++    struct adapter *adapters;
++    int adapter_count;
++}
++*ADL_CONTEXT_HANDLE;
++
++static ADL_CONTEXT_HANDLE default_ctx;
++
++int CDECL ADL2_Main_Control_Destroy(ADL_CONTEXT_HANDLE ctx)
++{
++    int i;
++
++    TRACE("ctx %p.\n", ctx);
++
++    if (!ctx) return ADL_ERR;
++    if (ctx == default_ctx) default_ctx = NULL;
++
++    for (i = 0; i < ctx->gpu_count; ++i)
++        free(ctx->gpus[i].displays);
++
++    free(ctx->adapters);
++    free(ctx->gpus);
++    free(ctx);
++    return ADL_OK;
++}
++
++static int init_info(ADL_CONTEXT_HANDLE ctx)
++{
++    DISPLAYCONFIG_PATH_INFO *paths = NULL;
++    DISPLAYCONFIG_MODE_INFO *modes = NULL;
++    DXGI_ADAPTER_DESC1 adapter_desc;
++    DXGI_OUTPUT_DESC1 output_desc1;
++    IDXGIFactory1 *dxgi_factory = NULL;
++    UINT32 path_count, mode_count;
++    WCHAR *gpu_iface_list = NULL, *p;
++    IDXGIAdapter1 *dxgi_adapter;
++    IDXGIOutput *output;
++    DISPLAY_DEVICEA dd;
++    IDXGIOutput6 *output6;
++    unsigned int i, j, k, count;
++    int err = ADL_ERR;
++    struct monitor *display;
++    struct adapter *adapter;
++    struct gpu *gpu;
++    char buffer[256];
++    WCHAR instance_id[256];
++    DEVPROPTYPE type;
++    DWORD ret;
++    ULONG size;
++    GUID guid = GUID_DEVINTERFACE_DISPLAY_ADAPTER;
++
++    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&dxgi_factory)))
++        goto done;
++
++    if (CM_Get_Device_Interface_List_SizeW(&size, &guid, NULL, CM_GET_DEVICE_INTERFACE_LIST_PRESENT))
++        goto done;
++
++    gpu_iface_list = malloc(size * sizeof(*gpu_iface_list));
++    if (CM_Get_Device_Interface_ListW(&guid, NULL, gpu_iface_list, size, CM_GET_DEVICE_INTERFACE_LIST_PRESENT))
++        goto done;
++
++    /* Get GPUs. */
++    p = gpu_iface_list;
++    count = ctx->adapter_count;
++    while (*p)
++    {
++        DEVINST devinst;
++
++        ascii_from_unicode(buffer, p);
++        ctx->gpus = realloc(ctx->gpus, (ctx->gpu_count + 1) * sizeof(*ctx->gpus));
++        memset(&ctx->gpus[ctx->gpu_count], 0, sizeof(*ctx->gpus));
++        strcpy(ctx->gpus[ctx->gpu_count].device_path, buffer);
++        size = ARRAY_SIZE(instance_id);
++        if (CM_Get_Device_Interface_PropertyW(p, &DEVPKEY_Device_InstanceId, &type, (BYTE *)instance_id, &size, 0))
++            continue;
++        if (CM_Locate_DevNodeW(&devinst, instance_id, 0))
++            continue;
++        size = sizeof(ctx->gpus[i].luid);
++        if (CM_Get_DevNode_PropertyW(devinst, &DEVPROPKEY_GPU_LUID, &type, (BYTE *)&ctx->gpus[ctx->gpu_count].luid, &size, 0))
++            continue;
++
++        ++ctx->gpu_count;
++        p += wcslen(p) + 1;
++    }
++    ctx->adapter_count = count;
++    free(gpu_iface_list);
++
++    /* Get adapters and monitors. */
++    do
++    {
++        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count))
++            goto done;
++
++        paths = realloc(paths, sizeof(*paths) * path_count);
++        modes = realloc(modes, sizeof(*modes) * mode_count);
++
++        ret = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL);
++    } while (ret == ERROR_INSUFFICIENT_BUFFER);
++    if (ret) goto done;
++
++    for (i = 0; i < path_count; ++i)
++    {
++        DISPLAYCONFIG_SOURCE_DEVICE_NAME source_name;
++        DISPLAYCONFIG_TARGET_DEVICE_NAME target_name;
++
++        for (j = 0; j < ctx->gpu_count; ++j)
++        {
++            if (!memcmp(&ctx->gpus[j].luid, &paths[i].sourceInfo.adapterId, sizeof(ctx->gpus[j].luid))) break;
++        }
++        if (j == ctx->gpu_count)
++        {
++            ERR("Adapter luid %#x:%#x not found in gpu list.\n",
++                    (int)paths[i].sourceInfo.adapterId.HighPart, (int)paths[i].sourceInfo.adapterId.LowPart );
++            continue;
++        }
++        gpu = &ctx->gpus[j];
++
++        for (j = 0; j < ctx->adapter_count; ++j)
++        {
++            if (ctx->adapters[j].source_id == paths[i].sourceInfo.id) break;
++        }
++        if (j == ctx->adapter_count)
++        {
++            ctx->adapters = realloc(ctx->adapters, (j + 1) * sizeof(*ctx->adapters));
++            adapter = &ctx->adapters[j];
++            memset(adapter, 0, sizeof(*ctx->adapters));
++            adapter->gpu = gpu;
++            adapter->source_id = paths[i].sourceInfo.id;
++
++            source_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
++            source_name.header.size = sizeof(source_name);
++            source_name.header.adapterId = paths[i].sourceInfo.adapterId;
++            source_name.header.id = paths[i].sourceInfo.id;
++            if (DisplayConfigGetDeviceInfo(&source_name.header)) goto done;
++            ascii_from_unicode(adapter->gdi_device_name, source_name.viewGdiDeviceName);
++
++            if (!gpu->adapter_count) gpu->first_adapter_index = ctx->adapter_count;
++            ++ctx->adapter_count;
++            ++gpu->adapter_count;
++        }
++        else adapter = &ctx->adapters[j];
++
++        for (j = 0; j < gpu->display_count; ++j)
++        {
++            if (paths[i].targetInfo.id == gpu->displays[j].output_id) break;
++        }
++
++        if (j == gpu->display_count)
++        {
++            gpu->displays = realloc(gpu->displays, (gpu->display_count + 1) * sizeof(*gpu->displays));
++            display = &gpu->displays[gpu->display_count];
++            memset(display, 0, sizeof(*gpu->displays));
++            display->output_id = paths[i].targetInfo.id;
++            display->physical_adapter_index = gpu->first_adapter_index;
++            display->logical_adapter_index = adapter - &ctx->adapters[0];
++            target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
++            target_name.header.size = sizeof(target_name);
++            target_name.header.adapterId = paths[i].targetInfo.adapterId;
++            target_name.header.id = paths[i].targetInfo.id;
++            if (DisplayConfigGetDeviceInfo(&target_name.header)) goto done;
++            ascii_from_unicode(display->display_name, target_name.monitorFriendlyDeviceName);
++            display->mode = modes[paths[i].sourceInfo.modeInfoIdx].sourceMode;
++            display->refresh_rate = paths[i].targetInfo.refreshRate;
++            display->rotation = paths[i].targetInfo.rotation;
++            if (adapter->display)
++                ERR("Display is already assigned for adapter %s.\n", adapter->gdi_device_name);
++            adapter->display = display;
++            adapter->active = TRUE;
++            ++gpu->display_count;
++        }
++    }
++
++    /* Get driver path and device name for adapters. */
++    dd.cb = sizeof(dd);
++    for (i = 0; EnumDisplayDevicesA(NULL, i, &dd, EDD_GET_DEVICE_INTERFACE_NAME); ++i)
++    {
++        for (j = 0; j < ctx->adapter_count; ++j)
++        {
++            if (stricmp(ctx->adapters[i].gdi_device_name, dd.DeviceName)) continue;
++            strcpy(ctx->adapters[i].gpu->device_string, dd.DeviceString);
++            strcpy(ctx->adapters[i].driver_path, dd.DeviceKey);
++        }
++    }
++
++    /* Fake adapters for GPUs without outputs. */
++    for (i = 0; i < ctx->gpu_count; ++i)
++    {
++        gpu = &ctx->gpus[i];
++        if (gpu->adapter_count) continue;
++        ctx->adapters = realloc(ctx->adapters, (ctx->adapter_count + 1) * sizeof(*ctx->adapters));
++        adapter = &ctx->adapters[ctx->adapter_count];
++        memset(adapter, 0, sizeof(*ctx->adapters));
++        adapter->gpu = gpu;
++        gpu->first_adapter_index = ctx->adapter_count;
++        ++gpu->adapter_count;
++        ++ctx->adapter_count;
++        sprintf(adapter->gdi_device_name, "\\\\.\\DISPLAY%d", ctx->adapter_count);
++        ERR("No adapter for GPU %s, using fake %s.\n", gpu->device_string, adapter->gdi_device_name);
++    }
++
++    /* Initialize info queried from dxgi. */
++    for (i = 0; !IDXGIFactory1_EnumAdapters1(dxgi_factory, i, &dxgi_adapter); ++i)
++    {
++        if (FAILED(IDXGIAdapter1_GetDesc1(dxgi_adapter, &adapter_desc)))
++        {
++            IDXGIAdapter1_Release(dxgi_adapter);
++            continue;
++        }
++
++        for (j = 0; j < ctx->gpu_count; ++j)
++        {
++            if (memcmp(&adapter_desc.AdapterLuid, &ctx->gpus[j].luid, sizeof(adapter_desc.AdapterLuid))) continue;
++            gpu = &ctx->gpus[j];
++            gpu->dxgi_adapter_desc = adapter_desc;
++            gpu->vendor_id = adapter_desc.VendorId;
++            if (!gpu->device_string[0])
++                ascii_from_unicode(gpu->device_string, adapter_desc.Description);
++            break;
++        }
++        if (j == ctx->gpu_count)
++            ERR("Could not find gpu for dxgi adapter device %s.\n", debugstr_w(adapter_desc.Description));
++
++        for (j = 0; !IDXGIAdapter1_EnumOutputs(dxgi_adapter, j, &output); ++j)
++        {
++            if (IDXGIOutput_QueryInterface(output, &IID_IDXGIOutput6, (void**)&output6))
++            {
++                IDXGIOutput_Release(output);
++                continue;
++            }
++            if (IDXGIOutput6_GetDesc1(output6, &output_desc1))
++            {
++                IDXGIOutput_Release(output);
++                IDXGIOutput6_Release(output6);
++                continue;
++            }
++
++            ascii_from_unicode(buffer, output_desc1.DeviceName);
++            for (k = 0; k < ctx->adapter_count; ++k)
++            {
++                adapter = &ctx->adapters[k];
++                if (stricmp(buffer, adapter->gdi_device_name) || !adapter->display) continue;
++                adapter->display->dxgi_output_desc = output_desc1;
++                adapter->display->found_dxgi_output = TRUE;
++                adapter->active = TRUE;
++                break;
++            }
++            if (k == ctx->adapter_count)
++                ERR("No adapter found for dxgi output %s.\n", debugstr_w(output_desc1.DeviceName));
++            IDXGIOutput6_Release(output6);
++            IDXGIOutput_Release(output);
++        }
++        IDXGIAdapter1_Release(dxgi_adapter);
++    }
++    for (i = 0; i < ctx->adapter_count; ++i)
++    {
++        if (!(display = ctx->adapters[i].display)) continue;
++        if (!display->found_dxgi_output)
++        {
++            ERR("No dxgi output found for display %d, %s, adapter %d, %s.\n",
++                    i, display->display_name, display->logical_adapter_index,
++                    ctx->adapters[i].gdi_device_name);
++        }
++    }
++    err = ADL_OK;
++
++done:
++    free(paths);
++    free(modes);
++    if (dxgi_factory) IDXGIFactory1_Release(dxgi_factory);
++    return err;
++}
++
++int CDECL ADL2_Main_Control_Create(ADL_MAIN_MALLOC_CALLBACK cb, int arg, ADL_CONTEXT_HANDLE *ptr)
++{
++    ADL_CONTEXT_HANDLE ctx;
++    int ret;
++
++    TRACE("cb %p, arg %d, ptr %p.\n", cb, arg, ptr);
++
++    ctx = calloc( 1, sizeof(**ptr));
++    ctx->malloc = cb;
++    if ((ret = init_info(ctx)))
++    {
++        ERR("Initialization failed.\n");
++        ADL2_Main_Control_Destroy(ctx);
++        return ret;
++    }
++    if (default_ctx) ADL2_Main_Control_Destroy(default_ctx);
++    default_ctx = ctx;
++    *ptr = ctx;
++    TRACE("-> %p.\n", *ptr);
++    return ADL_OK;
++}
++
++int CDECL ADL_Main_Control_Create(ADL_MAIN_MALLOC_CALLBACK cb, int arg)
++{
++    TRACE("cb %p, arg %d.\n", cb, arg);
++
++    return ADL2_Main_Control_Create(cb, arg, &default_ctx);
++}
++
++int CDECL ADL_Main_Control_Destroy(void)
++{
++    TRACE(".\n");
++
++    return ADL2_Main_Control_Destroy(default_ctx);
++}
++
++int CDECL ADL2_Adapter_NumberOfAdapters_Get(ADL_CONTEXT_HANDLE ctx, int *count)
++{
++    TRACE("ctx %p, count %p.\n", ctx, count);
++
++    *count = ctx->adapter_count;
++    TRACE("*count = %d\n", *count);
++    return ADL_OK;
++}
++
++int CDECL ADL2_Graphics_VersionsX2_Get(ADL_CONTEXT_HANDLE ptr, ADLVersionsInfoX2 *ver)
++{
++    TRACE("ptr %p, ver %p.\n", ptr, ver);
++    memcpy(ver, &version2, sizeof(version2));
++    return ADL_OK;
++}
++
++int CDECL ADL2_Graphics_Versions_Get(ADL_CONTEXT_HANDLE ctx, ADLVersionsInfo *ver)
++{
++    TRACE("ctx %p, ver %p.\n", ctx, ver);
++    memcpy(ver, &version, sizeof(version));
++    return ADL_OK;
++}
++
++int CDECL ADL_Graphics_Versions_Get(ADLVersionsInfo *ver)
++{
++    TRACE("ver %p.\n", ver);
++    memcpy(ver, &version, sizeof(version));
++    return ADL_OK;
++}
++
++int CDECL ADL_Adapter_NumberOfAdapters_Get(int *count)
++{
++    TRACE("count %p.\n", count);
++
++    return ADL2_Adapter_NumberOfAdapters_Get(default_ctx, count);
++}
++
++/* yep, seriously */
++static int convert_vendor_id(int id)
++{
++    char str[16];
++    snprintf(str, ARRAY_SIZE(str), "%x", id);
++    return atoi(str);
++}
++
++static int adapter_info_get(ADL_CONTEXT_HANDLE ctx, ADLAdapterInfo *adapters, int input_size)
++{
++    int i, count = input_size / sizeof(*adapters);
++    char buffer[256], *p;
++
++    memset(adapters, 0, input_size);
++
++    for (i = 0; i < count; i++)
++    {
++        adapters[i].iSize = sizeof(ADLAdapterInfo);
++        adapters[i].iAdapterIndex = i;
++        adapters[i].iOSDisplayIndex = i;
++
++        strcpy(buffer, ctx->adapters[i].gpu->device_path + 4);
++        if ((p = strrchr(buffer, '#'))) *p = 0;
++        for (p = buffer; *p; ++p)
++            if (*p == '#') *p = '\\';
++        if (ctx->adapters[i].source_id)
++            sprintf(adapters[i].strPNPString, "%s&%02d", buffer, ctx->adapters[i].source_id + 1);
++        else
++            strcpy(adapters[i].strPNPString, buffer);
++        strcpy(adapters[i].strUDID, adapters[i].strPNPString);
++        for (p = adapters[i].strUDID; *p; ++p)
++            if (*p == '\\') *p = '_';
++        *p++ = 'A';
++        *p = 0;
++
++        adapters[i].iVendorID = convert_vendor_id(ctx->adapters[i].gpu->vendor_id);
++        strcpy(adapters[i].strAdapterName, ctx->adapters[i].gpu->device_string);
++        strcpy(adapters[i].strDisplayName, ctx->adapters[i].gdi_device_name);
++        strcpy(adapters[i].strDriverPath, ctx->adapters[i].driver_path);
++    }
++    return ADL_OK;
++}
++
++int CDECL ADL2_Adapter_AdapterInfo_Get(ADL_CONTEXT_HANDLE ctx, ADLAdapterInfo *adapters, int input_size)
++{
++    TRACE("ctx %p, adapters %p, input_size %d.\n", ctx, adapters, input_size);
++
++    if (!adapters) return ADL_ERR_INVALID_PARAM;
++    if (input_size != default_ctx->adapter_count * sizeof(ADLAdapterInfo)) return ADL_ERR_INVALID_PARAM;
++
++    return adapter_info_get(ctx, adapters, input_size);
++}
++
++int CDECL ADL_Adapter_AdapterInfo_Get(ADLAdapterInfo *adapters, int input_size)
++{
++    return ADL2_Adapter_AdapterInfo_Get(default_ctx, adapters, input_size);
++}
++
++int CDECL ADL2_Adapter_AdapterInfoX2_Get(ADL_CONTEXT_HANDLE ctx, ADLAdapterInfo **info)
++{
++    TRACE("ctx %p, info %p.\n", ctx, info);
++
++    *info = ctx->malloc( ctx->adapter_count * sizeof(**info) );
++    return adapter_info_get(ctx, *info, ctx->adapter_count * sizeof(**info));
++}
++
++int CDECL ADL2_Adapter_Active_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, int *status)
++{
++    TRACE("ctx %p, adapter_index %d, status %p.\n", ctx, adapter_index, status);
++
++    if (adapter_index >= ctx->adapter_count) return ADL_ERR_INVALID_ADL_IDX;
++    *status = ctx->adapters[adapter_index].active;
++    return ADL_OK;
++}
++
++int CDECL ADL2_Display_DisplayInfo_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, int *num_displays, ADLDisplayInfo **info, int force_detect)
++{
++    struct gpu *gpu;
++    int i;
++
++    TRACE("adapter %d, num_displays %p, info %p.\n", adapter_index, num_displays, info);
++
++    if (info == NULL || num_displays == NULL) return ADL_ERR_NULL_POINTER;
++
++    if (adapter_index >= ctx->adapter_count) return ADL_ERR_INVALID_PARAM;
++
++    gpu = ctx->adapters[adapter_index].gpu;
++    *num_displays = gpu->display_count;
++
++    *info = ctx->malloc(*num_displays * sizeof(**info));
++    memset(*info, 0, *num_displays * sizeof(**info));
++
++    for (i = 0; i < *num_displays; i++)
++    {
++        (*info)[i].displayID.iDisplayLogicalAdapterIndex = gpu->displays[i].logical_adapter_index;
++        (*info)[i].displayID.iDisplayLogicalIndex = i;
++        (*info)[i].displayID.iDisplayPhysicalAdapterIndex = gpu->displays[i].physical_adapter_index;
++        (*info)[i].displayID.iDisplayPhysicalIndex = i;
++        strcpy((*info)[i].strDisplayName, gpu->displays[i].display_name);
++        (*info)[i].iDisplayType = 2 /* ADL_DT_LCD_PANEL */;
++        (*info)[i].iDisplayOutputType = 4 /* ADL_DOT_DIGITAL */;
++        (*info)[i].iDisplayInfoValue = ADL_DISPLAY_DISPLAYINFO_DISPLAYCONNECTED | ADL_DISPLAY_DISPLAYINFO_DISPLAYMAPPED;
++        (*info)[i].iDisplayInfoMask = (*info)[i].iDisplayInfoValue;
++    }
++
++    return ADL_OK;
++}
++
++int CDECL ADL_Display_DisplayInfo_Get(int adapter_index, int *num_displays, ADLDisplayInfo **info, int force_detect)
++{
++    TRACE(".\n");
++
++    return ADL2_Display_DisplayInfo_Get(default_ctx, adapter_index, num_displays, info, force_detect);
++}
++
++static int chroma_value_conv(float v)
++{
++    return lrintf(v * 10000);
++}
++
++int CDECL ADL2_Display_DDCInfo2_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, int display_index, ADLDDCInfo2 *info)
++{
++    DXGI_OUTPUT_DESC1 *desc;
++    struct monitor *display;
++    struct gpu *gpu;
++    FIXME("ctx %p, adapter_index %d, display_index %d, info %p semi-stub.\n", ctx, adapter_index,
++            display_index, info);
++    memset(info, 0, sizeof(*info));
++    info->ulSize = sizeof(*info);
++
++    if (adapter_index >= ctx->adapter_count) return ADL_ERR_INVALID_PARAM;
++    gpu = ctx->adapters[adapter_index].gpu;
++    if (display_index >= gpu->display_count) return ADL_OK;
++    display = &gpu->displays[display_index];
++
++    desc = &display->dxgi_output_desc;
++    info->ulSupportsDDC = 1;
++    strcpy(info->cDisplayName, display->display_name);
++    info->iSupportedHDR = (desc->ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
++    info->iPanelPixelFormat = ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB888;
++    info->iSupportedTransferFunction = ADL_TF_sRGB | ADL_TF_LINEAR_0_1;
++    info->iSupportedColorSpace = ADL_CS_sRGB;
++    if (info->iSupportedHDR)
++    {
++        TRACE("HDR is supported.\n");
++        info->iPanelPixelFormat |= ADL_DISPLAY_DDCINFO_PIXEL_FORMAT_RGB101010;
++        info->iSupportedTransferFunction |= ADL_TF_PQ2084;
++        info->iSupportedColorSpace |= ADL_CS_BT2020;
++    }
++    info->iNativeDisplayChromaticityRedX = chroma_value_conv(desc->RedPrimary[0]);
++    info->iNativeDisplayChromaticityRedY = chroma_value_conv(desc->RedPrimary[1]);
++    info->iNativeDisplayChromaticityGreenX = chroma_value_conv(desc->GreenPrimary[0]);
++    info->iNativeDisplayChromaticityGreenY = chroma_value_conv(desc->GreenPrimary[1]);
++    info->iNativeDisplayChromaticityBlueX = chroma_value_conv(desc->BluePrimary[0]);
++    info->iNativeDisplayChromaticityBlueY = chroma_value_conv(desc->BluePrimary[1]);
++    info->iNativeDisplayChromaticityWhitePointX = chroma_value_conv(desc->WhitePoint[0]);
++    info->iNativeDisplayChromaticityWhitePointY = chroma_value_conv(desc->WhitePoint[1]);
++
++    info->ulMinLuminanceData = desc->MinLuminance;
++    info->ulMaxLuminanceData = desc->MaxLuminance;
++    info->ulAvgLuminanceData = desc->MaxFullFrameLuminance;
++    return ADL_OK;
++}
++
++int CDECL ADL_Adapter_Crossfire_Caps(int adapter_index, int *preffered, int *num_comb, ADLCrossfireComb** comb)
++{
++    FIXME("adapter %d, preffered %p, num_comb %p, comb %p stub!\n", adapter_index, preffered, num_comb, comb);
++    return ADL_ERR;
++}
++
++int CDECL ADL2_Adapter_Crossfire_Caps(ADL_CONTEXT_HANDLE context, int adapter_index, int *preffered, int *num_comb, ADLCrossfireComb** comb)
++{
++    FIXME("context %p, adapter %d, preffered %p, num_comb %p, comb %p stub!\n", context, adapter_index, preffered, num_comb, comb);
++    return ADL_ERR;
++}
++
++int CDECL ADL_Adapter_Crossfire_Get(int adapter_index, ADLCrossfireComb *comb, ADLCrossfireInfo *info)
++{
++    FIXME("adapter %d, comb %p, info %p, stub!\n", adapter_index, comb, info);
++    return ADL_ERR;
++}
++
++int CDECL ADL2_Adapter_ASICFamilyType_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, int *asic_type, int *valids)
++{
++    FIXME("adapter %d, asic_type %p, valids %p, stub.\n", adapter_index, asic_type, valids);
++
++    if (asic_type == NULL || valids == NULL)
++        return ADL_ERR_NULL_POINTER;
++
++    if (ctx->adapters[adapter_index].gpu->vendor_id != VENDOR_AMD)
++        return ADL_ERR_NOT_SUPPORTED;
++
++    *asic_type = ADL_ASIC_DISCRETE;
++    *valids = ADL_ASIC_MASK;
++
++    return ADL_OK;
++}
++
++int CDECL ADL_Adapter_ASICFamilyType_Get(int adapter_index, int *asic_type, int *valids)
++{
++    TRACE("adapter %d, asic_type %p, valids %p.\n", adapter_index, asic_type, valids);
++    return ADL2_Adapter_ASICFamilyType_Get(default_ctx, adapter_index, asic_type, valids);
++}
++
++static int get_max_clock(const char *clock, int default_value)
++{
++    char path[MAX_PATH], line[256];
++    FILE *file;
++    int drm_card, value = 0;
++
++    for (drm_card = 0; drm_card < MAX_GPUS; drm_card++)
++    {
++        sprintf(path, "/sys/class/drm/card%d/device/pp_dpm_%s", drm_card, clock);
++        file = fopen(path, "r");
++
++        if (file == NULL)
++            continue;
++
++        while (fgets(line, sizeof(line), file) != NULL)
++        {
++            char *number;
++
++            number = strchr(line, ' ');
++            if (number == NULL)
++            {
++                WARN("pp_dpm_%s file has unexpected format\n", clock);
++                break;
++            }
++
++            number++;
++            value = max(strtol(number, NULL, 0), value);
++        }
++    }
++
++    if (value != 0)
++        return value;
++
++    return default_value;
++}
++
++/* documented in the "Linux Specific APIs" section, present and used on Windows */
++/* the name and documentation suggests that this returns current freqs, but it's actually max */
++int CDECL ADL2_Adapter_ObservedClockInfo_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, int *core_clock, int *memory_clock)
++{
++    FIXME("ctx %p, adapter %d, core_clock %p, memory_clock %p, stub.\n", ctx, adapter_index, core_clock, memory_clock);
++
++    if (core_clock == NULL || memory_clock == NULL) return ADL_ERR;
++    if (adapter_index >= ctx->adapter_count) return ADL_ERR_INVALID_ADL_IDX;
++    if (ctx->adapters[adapter_index].gpu->vendor_id != VENDOR_AMD) return ADL_ERR_INVALID_ADL_IDX;
++
++    /* default values based on RX580 */
++    *core_clock = get_max_clock("sclk", 1350);
++    *memory_clock = get_max_clock("mclk", 2000);
++
++    TRACE("*core_clock: %i, *memory_clock %i\n", *core_clock, *memory_clock);
++
++    return ADL_OK;
++}
++
++int CDECL ADL_Adapter_ObservedClockInfo_Get(int adapter_index, int *core_clock, int *memory_clock)
++{
++    TRACE("adapter_index %d, core_clock %p, memory_clock %p.\n", adapter_index, core_clock, memory_clock);
++
++    return ADL2_Adapter_ObservedClockInfo_Get(default_ctx, adapter_index, core_clock, memory_clock);
++}
++
++
++int CDECL ADL2_Adapter_Graphic_Core_Info_Get(ADL_CONTEXT_HANDLE context, int adapter_index, ADLGraphicCoreInfo *info)
++{
++    FIXME("context %p, adapter_index %d, info %p stub.\n", context, adapter_index, info);
++
++    memset(info, 0, sizeof(*info));
++    info->iNumPEsPerCU = 1000;
++    info->iNumCUs = 1000;
++    info->iGCGen = 100;
++    info->iNumROPs = 10000;
++    info->iNumSIMDs = 10000;
++    return ADL_OK;
++}
++
++/* documented in the "Linux Specific APIs" section, present and used on Windows */
++int CDECL ADL2_Adapter_MemoryInfo_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, ADLMemoryInfo *mem_info)
++{
++    FIXME("ctx %p, adapter %d, mem_info %p stub.\n", ctx, adapter_index, mem_info);
++
++    if (mem_info == NULL) return ADL_ERR_NULL_POINTER;
++    if (adapter_index >= ctx->adapter_count) return ADL_ERR_INVALID_ADL_IDX;
++    if (ctx->adapters[adapter_index].gpu->vendor_id != VENDOR_AMD) return ADL_ERR;
++
++    mem_info->iMemorySize = ctx->adapters[adapter_index].gpu->dxgi_adapter_desc.DedicatedVideoMemory;
++    mem_info->iMemoryBandwidth = 256000; /* not exposed on Linux, probably needs a lookup table */
++
++    TRACE("iMemoryBandwidth %s, iMemorySize %s\n",
++            wine_dbgstr_longlong(mem_info->iMemoryBandwidth),
++            wine_dbgstr_longlong(mem_info->iMemorySize));
++    return ADL_OK;
++}
++
++int CDECL ADL_Adapter_MemoryInfo_Get(int adapter_index, ADLMemoryInfo *mem_info)
++{
++    TRACE("adapter_index %d, mem_info %p.\n", adapter_index, mem_info);
++
++    return ADL2_Adapter_MemoryInfo_Get(default_ctx, adapter_index, mem_info);
++}
++
++int CDECL ADL2_Graphics_Platform_Get(ADL_CONTEXT_HANDLE ctx, int *platform)
++{
++    int i;
++
++    FIXME("platform %p, stub.\n", platform);
++
++    *platform = GRAPHICS_PLATFORM_UNKNOWN;
++
++    for (i = 0; i < ctx->gpu_count; ++i)
++    {
++        if (ctx->gpus[i].vendor_id == VENDOR_AMD)
++        {
++            *platform = GRAPHICS_PLATFORM_DESKTOP;
++            break;
++        }
++    }
++
++    /* NOTE: The real value can be obtained by doing:
++     * 1. ioctl(DRM_AMDGPU_INFO) with AMDGPU_INFO_DEV_INFO - dev_info.ids_flags & AMDGPU_IDS_FLAGS_FUSION
++     * 2. VkPhysicalDeviceType() if we ever want to use Vulkan directly
++     */
++
++    return ADL_OK;
++}
++
++int CDECL ADL_Graphics_Platform_Get(int *platform)
++{
++    TRACE("platform %p.\n", platform);
++
++    return ADL2_Graphics_Platform_Get(default_ctx, platform);
++}
++
++int CDECL ADL2_Display_DisplayMapConfig_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, int *display_map_count, ADLDisplayMap **display_maps,
++        int *display_target_count, ADLDisplayTarget **display_targets, int options)
++{
++    struct gpu *gpu;
++    int i;
++
++    TRACE("ctx %p, adapter_index %d, display_map_count %p, display_maps %p, "
++            "display_target_count %p, display_targets %p, options %d.\n",
++            ctx, adapter_index, display_map_count, display_maps, display_target_count,
++            display_targets, options);
++
++    if (adapter_index >= ctx->adapter_count) return ADL_ERR_INVALID_ADL_IDX;
++    gpu = ctx->adapters[adapter_index].gpu;
++    if (!gpu->display_count) return ADL_ERR_NOT_SUPPORTED;
++    *display_map_count = gpu->display_count;
++    *display_maps = ctx->malloc(*display_map_count * sizeof(**display_maps));
++    memset(*display_maps, 0, *display_map_count * sizeof(**display_maps));
++    *display_target_count = gpu->display_count;
++    *display_targets = ctx->malloc(*display_target_count * sizeof(**display_targets));
++    memset(*display_targets, 0, *display_target_count * sizeof(**display_targets));
++
++    for (i = 0; i < gpu->display_count; ++i)
++    {
++        ADLMode *m = (ADLMode *)&(*display_maps)[i].displayMode;
++        DISPLAYCONFIG_SOURCE_MODE *dc_mode = &gpu->displays[i].mode;
++
++        (*display_maps)[i].iDisplayMapIndex = gpu->displays[i].logical_adapter_index;
++        (*display_maps)[i].iNumDisplayTarget = 1;
++        (*display_maps)[i].iFirstDisplayTargetArrayIndex = i;
++        (*display_maps)[i].iDisplayMapMask = 0xf;
++        (*display_maps)[i].iDisplayMapValue = 0x4; /* ADL_DISPLAY_DISPLAYMAP_MANNER_SINGLE */
++
++        m->displayID.iDisplayLogicalAdapterIndex = gpu->displays[i].logical_adapter_index;
++        m->displayID.iDisplayLogicalIndex = i;
++        m->iAdapterIndex = gpu->displays[i].logical_adapter_index;
++        m->iXPos = dc_mode->position.x;
++        m->iYPos = dc_mode->position.y;
++        m->iXRes = dc_mode->width;
++        m->iYRes = dc_mode->height;
++        m->iColourDepth = 32;
++        m->fRefreshRate = (float)gpu->displays[i].refresh_rate.Numerator / gpu->displays[i].refresh_rate.Denominator;
++        m->iOrientation = (gpu->displays[i].rotation - 1) * 90;
++        m->iModeMask = 0xff;
++        m->iModeValue = 0x46;
++
++        (*display_targets)[i].displayID = m->displayID;
++        (*display_targets)[i].iDisplayMapIndex = i;
++        (*display_targets)[i].iDisplayTargetMask = 1;
++        (*display_targets)[i].iDisplayTargetValue = 1;
++    }
++    return ADL_OK;
++}
++
++int CDECL ADL_Display_DisplayMapConfig_Get(int adapter_index, int *display_map_count, ADLDisplayMap **display_maps,
++        int *display_target_count, ADLDisplayTarget **display_targets, int options)
++{
++    TRACE("adapter_index %d, display_map_count %p, display_maps %p, "
++            "display_target_count %p, display_targets %p, options %d.\n",
++            adapter_index, display_map_count, display_maps, display_target_count,
++            display_targets, options);
++
++    return ADL2_Display_DisplayMapConfig_Get(default_ctx, adapter_index, display_map_count, display_maps,
++            display_target_count, display_targets, options);
++}
++
++int CDECL ADL_Display_MVPUStatus_Get(int adapter_index, ADLMVPUStatus *mvpu_status)
++{
++    TRACE("adapter_index %d, mvpu_status %p.\n", adapter_index, mvpu_status);
++
++    memset(&mvpu_status->iActiveAdapterCount, 0, sizeof(*mvpu_status) - offsetof(ADLMVPUStatus, iActiveAdapterCount));
++    return ADL_OK;
++}
++
++int CDECL ADL_Display_ODClockInfo_Get(int adapter_index, ADLAdapterODClockInfo *clock_info)
++{
++    FIXME("adapter_index %d, clock_info %p stub.\n", adapter_index, clock_info);
++
++    clock_info->iFlags = ADL_DL_CLOCKINFO_FLAG_ALWAYSFULLSCREEN3D;
++    clock_info->sMemoryClock.iStepClock = 500;
++    clock_info->sMemoryClock.iDefaultClock = 210000;
++    clock_info->sMemoryClock.iMaxClock = 210000;
++    clock_info->sMemoryClock.iMinClock = 210000;
++    clock_info->sMemoryClock.iCurrentClock = 210000;
++    clock_info->sMemoryClock.iRequestedClock = 210000;
++    clock_info->sEngineClock = clock_info->sMemoryClock;
++    return ADL_OK;
++}
++
++int CDECL ADL2_Device_PMLog_Device_Create(ADL_CONTEXT_HANDLE ctx, int adapter_index, ADL_D3DKMT_HANDLE *device)
++{
++    FIXME("ctx %p, adapter_index %d, device %p stub.\n", ctx, adapter_index, device);
++
++    return ADL_ERR_NOT_SUPPORTED;
++}
++
++int CDECL ADL2_Overdrive_Caps(ADL_CONTEXT_HANDLE ctx, int adapter_index, int *supported, int *enabled, int *version)
++{
++    FIXME("ctx %p, adapter_index %d, supported %p, enabled %p, version %p stub.\n",
++            ctx, adapter_index, supported, enabled, version);
++
++    *supported = 0;
++    *enabled = 0;
++    *version = 0;
++    return ADL_ERR_NOT_SUPPORTED;
++}
++
++int CDECL ADL2_OverdriveN_Temperature_Get(ADL_CONTEXT_HANDLE ctx, int adapter_index, int type, int *temperature)
++{
++    FIXME("ctx %p, adapter_index %d, type %d, temperature %p.\n", ctx, adapter_index, type, temperature);
++
++    *temperature = 65000; /* 65C */
++    return ADL_OK;
++}
+diff --git a/dlls/atiadlxx/atiadlxx.spec b/dlls/atiadlxx/atiadlxx.spec
+new file mode 100644
+--- /dev/null
++++ b/dlls/atiadlxx/atiadlxx.spec
+@@ -0,0 +1,1138 @@
++@ stub ADL2_ADC_CurrentProfileFromDrv_Get
++@ stub ADL2_ADC_Display_AdapterDeviceProfileEx_Get
++@ stub ADL2_ADC_DrvDataToProfile_Copy
++@ stub ADL2_ADC_FindClosestMode_Get
++@ stub ADL2_ADC_IsDevModeEqual_Get
++@ stub ADL2_ADC_Profile_Apply
++@ stub ADL2_APO_AudioDelayAdjustmentInfo_Get
++@ stub ADL2_APO_AudioDelay_Restore
++@ stub ADL2_APO_AudioDelay_Set
++@ stub ADL2_AdapterLimitation_Caps
++@ stub ADL2_AdapterX2_Caps
++@ stub ADL2_Adapter_AMDAndNonAMDDIsplayClone_Get
++@ cdecl ADL2_Adapter_ASICFamilyType_Get(ptr long ptr ptr)
++@ stub ADL2_Adapter_ASICInfo_Get
++@ stub ADL2_Adapter_Accessibility_Get
++@ stub ADL2_Adapter_AceDefaults_Restore
++@ cdecl ADL2_Adapter_Active_Get(ptr long ptr)
++@ stub ADL2_Adapter_Active_Set
++@ stub ADL2_Adapter_Active_SetPrefer
++@ cdecl ADL2_Adapter_AdapterInfoX2_Get(ptr ptr)
++@ stub ADL2_Adapter_AdapterInfoX3_Get
++@ stub ADL2_Adapter_AdapterInfoX4_Get
++@ cdecl ADL2_Adapter_AdapterInfo_Get(ptr ptr long)
++@ stub ADL2_Adapter_AdapterList_Disable
++@ stub ADL2_Adapter_AdapterLocationPath_Get
++@ stub ADL2_Adapter_Aspects_Get
++@ stub ADL2_Adapter_AudioChannelSplitConfiguration_Get
++@ stub ADL2_Adapter_AudioChannelSplit_Disable
++@ stub ADL2_Adapter_AudioChannelSplit_Enable
++@ stub ADL2_Adapter_BigSw_Info_Get
++@ stub ADL2_Adapter_BlackAndWhiteLevelSupport_Get
++@ stub ADL2_Adapter_BlackAndWhiteLevel_Get
++@ stub ADL2_Adapter_BlackAndWhiteLevel_Set
++@ stub ADL2_Adapter_BoardLayout_Get
++@ stub ADL2_Adapter_Caps
++@ stub ADL2_Adapter_ChipSetInfo_Get
++@ stub ADL2_Adapter_CloneTypes_Get
++@ stub ADL2_Adapter_ConfigMemory_Cap
++@ stub ADL2_Adapter_ConfigMemory_Get
++@ stub ADL2_Adapter_ConfigureState_Get
++@ stub ADL2_Adapter_ConnectionData_Get
++@ stub ADL2_Adapter_ConnectionData_Remove
++@ stub ADL2_Adapter_ConnectionData_Set
++@ stub ADL2_Adapter_ConnectionState_Get
++@ stub ADL2_Adapter_CrossDisplayPlatformInfo_Get
++@ stub ADL2_Adapter_CrossGPUClone_Disable
++@ stub ADL2_Adapter_CrossdisplayAdapterRole_Caps
++@ stub ADL2_Adapter_CrossdisplayInfoX2_Set
++@ stub ADL2_Adapter_CrossdisplayInfo_Get
++@ stub ADL2_Adapter_CrossdisplayInfo_Set
++@ stub ADL2_Adapter_CrossfireX2_Get
++@ cdecl ADL2_Adapter_Crossfire_Caps(ptr long ptr ptr ptr)
++@ stub ADL2_Adapter_Crossfire_Get
++@ stub ADL2_Adapter_Crossfire_Set
++@ stub ADL2_Adapter_DefaultAudioChannelTable_Load
++@ stub ADL2_Adapter_Desktop_Caps
++@ stub ADL2_Adapter_Desktop_SupportedSLSGridTypes_Get
++@ stub ADL2_Adapter_DeviceID_Get
++@ stub ADL2_Adapter_DisplayAudioEndpoint_Enable
++@ stub ADL2_Adapter_DisplayAudioEndpoint_Mute
++@ stub ADL2_Adapter_DisplayAudioInfo_Get
++@ stub ADL2_Adapter_DisplayGTCCaps_Get
++@ stub ADL2_Adapter_Display_Caps
++@ stub ADL2_Adapter_DriverSettings_Get
++@ stub ADL2_Adapter_DriverSettings_Set
++@ stub ADL2_Adapter_ECC_ErrorInjection_Set
++@ stub ADL2_Adapter_ECC_ErrorRecords_Get
++@ stub ADL2_Adapter_EDC_ErrorInjection_Set
++@ stub ADL2_Adapter_EDC_ErrorRecords_Get
++@ stub ADL2_Adapter_EDIDManagement_Caps
++@ stub ADL2_Adapter_EmulationMode_Set
++@ stub ADL2_Adapter_ExtInfo_Get
++@ stub ADL2_Adapter_Feature_Caps
++@ stub ADL2_Adapter_FrameMetrics_Caps
++@ stub ADL2_Adapter_FrameMetrics_FrameDuration_Disable
++@ stub ADL2_Adapter_FrameMetrics_FrameDuration_Enable
++@ stub ADL2_Adapter_FrameMetrics_FrameDuration_Get
++@ stub ADL2_Adapter_FrameMetrics_FrameDuration_Start
++@ stub ADL2_Adapter_FrameMetrics_FrameDuration_Stop
++@ stub ADL2_Adapter_FrameMetrics_Get
++@ stub ADL2_Adapter_FrameMetrics_Start
++@ stub ADL2_Adapter_FrameMetrics_Stop
++@ stub ADL2_Adapter_Gamma_Get
++@ stub ADL2_Adapter_Gamma_Set
++@ cdecl ADL2_Adapter_Graphic_Core_Info_Get(ptr long ptr)
++@ stub ADL2_Adapter_HBC_Caps
++@ stub ADL2_Adapter_HBM_ECC_UC_Check
++@ stub ADL2_Adapter_Headless_Get
++@ stub ADL2_Adapter_ID_Get
++@ stub ADL2_Adapter_IsGamingDriver_Info_Get
++@ stub ADL2_Adapter_LocalDisplayConfig_Get
++@ stub ADL2_Adapter_LocalDisplayConfig_Set
++@ stub ADL2_Adapter_LocalDisplayState_Get
++@ stub ADL2_Adapter_MVPU_Set
++@ stub ADL2_Adapter_MaxCursorSize_Get
++@ stub ADL2_Adapter_MemoryInfo2_Get
++@ cdecl ADL2_Adapter_MemoryInfo_Get(ptr long ptr)
++@ stub ADL2_Adapter_MirabilisSupport_Get
++@ stub ADL2_Adapter_ModeSwitch
++@ stub ADL2_Adapter_ModeTimingOverride_Caps
++@ stub ADL2_Adapter_Modes_ReEnumerate
++@ stub ADL2_Adapter_NumberOfActivatableSources_Get
++@ cdecl ADL2_Adapter_NumberOfAdapters_Get(ptr ptr)
++@ cdecl ADL2_Adapter_ObservedClockInfo_Get(ptr long ptr ptr)
++@ stub ADL2_Adapter_PMLog_Start
++@ stub ADL2_Adapter_PMLog_Stop
++@ stub ADL2_Adapter_PMLog_Support_Get
++@ stub ADL2_Adapter_PreFlipPostProcessing_Disable
++@ stub ADL2_Adapter_PreFlipPostProcessing_Enable
++@ stub ADL2_Adapter_PreFlipPostProcessing_Get_Status
++@ stub ADL2_Adapter_PreFlipPostProcessing_Select_LUT_Algorithm
++@ stub ADL2_Adapter_PreFlipPostProcessing_Select_LUT_Buffer
++@ stub ADL2_Adapter_PreFlipPostProcessing_Unselect_LUT_Buffer
++@ stub ADL2_Adapter_Primary_Get
++@ stub ADL2_Adapter_Primary_Set
++@ stub ADL2_Adapter_RAS_ErrorInjection_Set
++@ stub ADL2_Adapter_RegValueInt_Get
++@ stub ADL2_Adapter_RegValueInt_Set
++@ stub ADL2_Adapter_RegValueString_Get
++@ stub ADL2_Adapter_RegValueString_Set
++@ stub ADL2_Adapter_SWInfo_Get
++@ stub ADL2_Adapter_Speed_Caps
++@ stub ADL2_Adapter_Speed_Get
++@ stub ADL2_Adapter_Speed_Set
++@ stub ADL2_Adapter_SupportedConnections_Get
++@ stub ADL2_Adapter_TRNG_Get
++@ stub ADL2_Adapter_Tear_Free_Cap
++@ stub ADL2_Adapter_VRAMUsage_Get
++@ stub ADL2_Adapter_VariBrightEnable_Set
++@ stub ADL2_Adapter_VariBrightLevel_Get
++@ stub ADL2_Adapter_VariBrightLevel_Set
++@ stub ADL2_Adapter_VariBright_Caps
++@ stub ADL2_Adapter_VerndorID_Int_get
++@ stub ADL2_Adapter_VideoBiosInfo_Get
++@ stub ADL2_Adapter_VideoTheaterModeInfo_Get
++@ stub ADL2_Adapter_VideoTheaterModeInfo_Set
++@ stub ADL2_Adapter_XConnectSupport_Get
++@ stub ADL2_ApplicationProfilesX2_AppInterceptionList_Set
++@ stub ADL2_ApplicationProfilesX2_AppStartStopInfo_Get
++@ stub ADL2_ApplicationProfiles_AppInterceptionList_Set
++@ stub ADL2_ApplicationProfiles_AppInterception_Set
++@ stub ADL2_ApplicationProfiles_AppStartStopInfo_Get
++@ stub ADL2_ApplicationProfiles_AppStartStop_Resume
++@ stub ADL2_ApplicationProfiles_Applications_Get
++@ stub ADL2_ApplicationProfiles_ConvertToCompact
++@ stub ADL2_ApplicationProfiles_DriverAreaPrivacy_Get
++@ stub ADL2_ApplicationProfiles_GetCustomization
++@ stub ADL2_ApplicationProfiles_HitListsX2_Get
++@ stub ADL2_ApplicationProfiles_HitListsX3_Get
++@ stub ADL2_ApplicationProfiles_HitLists_Get
++@ stub ADL2_ApplicationProfiles_ProfileApplicationX2_Assign
++@ stub ADL2_ApplicationProfiles_ProfileApplication_Assign
++@ stub ADL2_ApplicationProfiles_ProfileOfAnApplicationX2_Search
++@ stub ADL2_ApplicationProfiles_ProfileOfAnApplication_InMemorySearch
++@ stub ADL2_ApplicationProfiles_ProfileOfAnApplication_Search
++@ stub ADL2_ApplicationProfiles_Profile_Create
++@ stub ADL2_ApplicationProfiles_Profile_Exist
++@ stub ADL2_ApplicationProfiles_Profile_Remove
++@ stub ADL2_ApplicationProfiles_PropertyType_Get
++@ stub ADL2_ApplicationProfiles_Release_Get
++@ stub ADL2_ApplicationProfiles_RemoveApplication
++@ stub ADL2_ApplicationProfiles_StatusInfo_Get
++@ stub ADL2_ApplicationProfiles_System_Reload
++@ stub ADL2_ApplicationProfiles_User_Load
++@ stub ADL2_ApplicationProfiles_User_Unload
++@ stub ADL2_Audio_CurrentSampleRate_Get
++@ stub ADL2_AutoTuningResult_Get
++@ stub ADL2_BOOST_Settings_Get
++@ stub ADL2_BOOST_Settings_Set
++@ stub ADL2_Blockchain_BlockchainMode_Caps
++@ stub ADL2_Blockchain_BlockchainMode_Get
++@ stub ADL2_Blockchain_BlockchainMode_Set
++@ stub ADL2_Blockchain_Hashrate_Set
++@ stub ADL2_CDS_UnsafeMode_Set
++@ stub ADL2_CHILL_SettingsX2_Get
++@ stub ADL2_CHILL_SettingsX2_Set
++@ stub ADL2_CV_DongleSettings_Get
++@ stub ADL2_CV_DongleSettings_Reset
++@ stub ADL2_CV_DongleSettings_Set
++@ stub ADL2_Chill_Caps_Get
++@ stub ADL2_Chill_Settings_Get
++@ stub ADL2_Chill_Settings_Notify
++@ stub ADL2_Chill_Settings_Set
++@ stub ADL2_CustomFan_Caps
++@ stub ADL2_CustomFan_Get
++@ stub ADL2_CustomFan_Set
++@ stub ADL2_DELAG_Settings_Get
++@ stub ADL2_DELAG_Settings_Set
++@ stub ADL2_DFP_AllowOnlyCETimings_Get
++@ stub ADL2_DFP_AllowOnlyCETimings_Set
++@ stub ADL2_DFP_BaseAudioSupport_Get
++@ stub ADL2_DFP_GPUScalingEnable_Get
++@ stub ADL2_DFP_GPUScalingEnable_Set
++@ stub ADL2_DFP_HDMISupport_Get
++@ stub ADL2_DFP_MVPUAnalogSupport_Get
++@ stub ADL2_DFP_PixelFormat_Caps
++@ stub ADL2_DFP_PixelFormat_Get
++@ stub ADL2_DFP_PixelFormat_Set
++@ stub ADL2_DVRSupport_Get
++@ stub ADL2_Desktop_DOPP_Enable
++@ stub ADL2_Desktop_DOPP_EnableX2
++@ stub ADL2_Desktop_Detach
++@ stub ADL2_Desktop_Device_Create
++@ stub ADL2_Desktop_Device_Destroy
++@ stub ADL2_Desktop_ExclusiveModeX2_Get
++@ stub ADL2_Desktop_HardwareCursor_SetBitmap
++@ stub ADL2_Desktop_HardwareCursor_SetPosition
++@ stub ADL2_Desktop_HardwareCursor_Toggle
++@ stub ADL2_Desktop_PFPAComplete_Set
++@ stub ADL2_Desktop_PFPAState_Get
++@ stub ADL2_Desktop_PrimaryInfo_Get
++@ stub ADL2_Desktop_TextureState_Get
++@ stub ADL2_Desktop_Texture_Enable
++@ cdecl ADL2_Device_PMLog_Device_Create(ptr long ptr)
++@ stub ADL2_Device_PMLog_Device_Destroy
++@ stub ADL2_DisplayScaling_Set
++@ stub ADL2_Display_AdapterID_Get
++@ stub ADL2_Display_AdjustCaps_Get
++@ stub ADL2_Display_AdjustmentCoherent_Get
++@ stub ADL2_Display_AdjustmentCoherent_Set
++@ stub ADL2_Display_AudioMappingInfo_Get
++@ stub ADL2_Display_AvivoColor_Get
++@ stub ADL2_Display_AvivoCurrentColor_Set
++@ stub ADL2_Display_AvivoDefaultColor_Set
++@ stub ADL2_Display_BackLight_Get
++@ stub ADL2_Display_BackLight_Set
++@ stub ADL2_Display_BezelOffsetSteppingSize_Get
++@ stub ADL2_Display_BezelOffset_Set
++@ stub ADL2_Display_BezelSupported_Validate
++@ stub ADL2_Display_Capabilities_Get
++@ stub ADL2_Display_ColorCaps_Get
++@ stub ADL2_Display_ColorDepth_Get
++@ stub ADL2_Display_ColorDepth_Set
++@ stub ADL2_Display_ColorTemperatureSourceDefault_Get
++@ stub ADL2_Display_ColorTemperatureSource_Get
++@ stub ADL2_Display_ColorTemperatureSource_Set
++@ stub ADL2_Display_Color_Get
++@ stub ADL2_Display_Color_Set
++@ stub ADL2_Display_ConnectedDisplays_Get
++@ stub ADL2_Display_ContainerID_Get
++@ stub ADL2_Display_ControllerOverlayAdjustmentCaps_Get
++@ stub ADL2_Display_ControllerOverlayAdjustmentData_Get
++@ stub ADL2_Display_ControllerOverlayAdjustmentData_Set
++@ stub ADL2_Display_CustomizedModeListNum_Get
++@ stub ADL2_Display_CustomizedModeList_Get
++@ stub ADL2_Display_CustomizedMode_Add
++@ stub ADL2_Display_CustomizedMode_Delete
++@ stub ADL2_Display_CustomizedMode_Validate
++@ stub ADL2_Display_DCE_Get
++@ stub ADL2_Display_DCE_Set
++@ stub ADL2_Display_DDCBlockAccess_Get
++@ cdecl ADL2_Display_DDCInfo2_Get(ptr long long ptr)
++@ stub ADL2_Display_DDCInfo_Get
++@ stub ADL2_Display_Deflicker_Get
++@ stub ADL2_Display_Deflicker_Set
++@ stub ADL2_Display_DeviceConfig_Get
++@ stub ADL2_Display_DisplayContent_Cap
++@ stub ADL2_Display_DisplayContent_Get
++@ stub ADL2_Display_DisplayContent_Set
++@ cdecl ADL2_Display_DisplayInfo_Get(ptr long ptr ptr long)
++@ stub ADL2_Display_DisplayMapConfigX2_Set
++@ cdecl ADL2_Display_DisplayMapConfig_Get(ptr long ptr ptr ptr ptr long)
++@ stub ADL2_Display_DisplayMapConfig_PossibleAddAndRemove
++@ stub ADL2_Display_DisplayMapConfig_Set
++@ stub ADL2_Display_DisplayMapConfig_Validate
++@ stub ADL2_Display_DitherState_Get
++@ stub ADL2_Display_DitherState_Set
++@ stub ADL2_Display_Downscaling_Caps
++@ stub ADL2_Display_DpMstAuxMsg_Get
++@ stub ADL2_Display_DpMstInfo_Get
++@ stub ADL2_Display_DummyVirtual_Destroy
++@ stub ADL2_Display_DummyVirtual_Get
++@ stub ADL2_Display_EdidData_Get
++@ stub ADL2_Display_EdidData_Set
++@ stub ADL2_Display_EnumDisplays_Get
++@ stub ADL2_Display_FilterSVideo_Get
++@ stub ADL2_Display_FilterSVideo_Set
++@ stub ADL2_Display_ForcibleDisplay_Get
++@ stub ADL2_Display_ForcibleDisplay_Set
++@ stub ADL2_Display_FormatsOverride_Get
++@ stub ADL2_Display_FormatsOverride_Set
++@ stub ADL2_Display_FreeSyncState_Get
++@ stub ADL2_Display_FreeSyncState_Set
++@ stub ADL2_Display_FreeSync_Cap
++@ stub ADL2_Display_GamutMapping_Get
++@ stub ADL2_Display_GamutMapping_Reset
++@ stub ADL2_Display_GamutMapping_Set
++@ stub ADL2_Display_Gamut_Caps
++@ stub ADL2_Display_Gamut_Get
++@ stub ADL2_Display_Gamut_Set
++@ stub ADL2_Display_HDCP_Get
++@ stub ADL2_Display_HDCP_Set
++@ stub ADL2_Display_HDRState_Get
++@ stub ADL2_Display_HDRState_Set
++@ stub ADL2_Display_ImageExpansion_Get
++@ stub ADL2_Display_ImageExpansion_Set
++@ stub ADL2_Display_InfoPacket_Get
++@ stub ADL2_Display_InfoPacket_Set
++@ stub ADL2_Display_IsVirtual_Get
++@ stub ADL2_Display_LCDRefreshRateCapability_Get
++@ stub ADL2_Display_LCDRefreshRateOptions_Get
++@ stub ADL2_Display_LCDRefreshRateOptions_Set
++@ stub ADL2_Display_LCDRefreshRate_Get
++@ stub ADL2_Display_LCDRefreshRate_Set
++@ stub ADL2_Display_Limits_Get
++@ stub ADL2_Display_MVPUCaps_Get
++@ stub ADL2_Display_MVPUStatus_Get
++@ stub ADL2_Display_ModeTimingOverrideInfo_Get
++@ stub ADL2_Display_ModeTimingOverrideListX2_Get
++@ stub ADL2_Display_ModeTimingOverrideListX3_Get
++@ stub ADL2_Display_ModeTimingOverrideList_Get
++@ stub ADL2_Display_ModeTimingOverrideX2_Get
++@ stub ADL2_Display_ModeTimingOverrideX2_Set
++@ stub ADL2_Display_ModeTimingOverrideX3_Get
++@ stub ADL2_Display_ModeTimingOverride_Delete
++@ stub ADL2_Display_ModeTimingOverride_Get
++@ stub ADL2_Display_ModeTimingOverride_Set
++@ stub ADL2_Display_Modes_Get
++@ stub ADL2_Display_Modes_Set
++@ stub ADL2_Display_Modes_X2_Get
++@ stub ADL2_Display_MonitorPowerState_Set
++@ stub ADL2_Display_NativeAUXChannel_Access
++@ stub ADL2_Display_NeedWorkaroundFor5Clone_Get
++@ stub ADL2_Display_NumberOfDisplays_Get
++@ stub ADL2_Display_ODClockConfig_Set
++@ stub ADL2_Display_ODClockInfo_Get
++@ stub ADL2_Display_Overlap_NotifyAdjustment
++@ stub ADL2_Display_Overlap_Set
++@ stub ADL2_Display_Overscan_Get
++@ stub ADL2_Display_Overscan_Set
++@ stub ADL2_Display_PixelFormatDefault_Get
++@ stub ADL2_Display_PixelFormat_Get
++@ stub ADL2_Display_PixelFormat_Set
++@ stub ADL2_Display_Position_Get
++@ stub ADL2_Display_Position_Set
++@ stub ADL2_Display_PossibleMapping_Get
++@ stub ADL2_Display_PossibleMode_Get
++@ stub ADL2_Display_PowerXpressActiveGPU_Get
++@ stub ADL2_Display_PowerXpressActiveGPU_Set
++@ stub ADL2_Display_PowerXpressActvieGPUR2_Get
++@ stub ADL2_Display_PowerXpressVersion_Get
++@ stub ADL2_Display_PowerXpress_AutoSwitchConfig_Get
++@ stub ADL2_Display_PowerXpress_AutoSwitchConfig_Set
++@ stub ADL2_Display_PreferredMode_Get
++@ stub ADL2_Display_PreservedAspectRatio_Get
++@ stub ADL2_Display_PreservedAspectRatio_Set
++@ stub ADL2_Display_Property_Get
++@ stub ADL2_Display_Property_Set
++@ stub ADL2_Display_RcDisplayAdjustment
++@ stub ADL2_Display_ReGammaCoefficients_Get
++@ stub ADL2_Display_ReGammaCoefficients_Set
++@ stub ADL2_Display_ReducedBlanking_Get
++@ stub ADL2_Display_ReducedBlanking_Set
++@ stub ADL2_Display_RegammaR1_Get
++@ stub ADL2_Display_RegammaR1_Set
++@ stub ADL2_Display_Regamma_Get
++@ stub ADL2_Display_Regamma_Set
++@ stub ADL2_Display_SLSBuilder_CommonMode_Get
++@ stub ADL2_Display_SLSBuilder_Create
++@ stub ADL2_Display_SLSBuilder_DisplaysCanBeNextCandidateInSLS_Get
++@ stub ADL2_Display_SLSBuilder_DisplaysCanBeNextCandidateToEnabled_Get
++@ stub ADL2_Display_SLSBuilder_Get
++@ stub ADL2_Display_SLSBuilder_IsActive_Notify
++@ stub ADL2_Display_SLSBuilder_MaxSLSLayoutSize_Get
++@ stub ADL2_Display_SLSBuilder_TimeOut_Get
++@ stub ADL2_Display_SLSBuilder_Update
++@ stub ADL2_Display_SLSGrid_Caps
++@ stub ADL2_Display_SLSMapConfigX2_Delete
++@ stub ADL2_Display_SLSMapConfigX2_Get
++@ stub ADL2_Display_SLSMapConfig_Create
++@ stub ADL2_Display_SLSMapConfig_Delete
++@ stub ADL2_Display_SLSMapConfig_Get
++@ stub ADL2_Display_SLSMapConfig_ImageCropType_Set
++@ stub ADL2_Display_SLSMapConfig_Rearrange
++@ stub ADL2_Display_SLSMapConfig_SetState
++@ stub ADL2_Display_SLSMapConfig_SupportedImageCropType_Get
++@ stub ADL2_Display_SLSMapConfig_Valid
++@ stub ADL2_Display_SLSMapIndexList_Get
++@ stub ADL2_Display_SLSMapIndex_Get
++@ stub ADL2_Display_SLSMiddleMode_Get
++@ stub ADL2_Display_SLSMiddleMode_Set
++@ stub ADL2_Display_SLSRecords_Get
++@ stub ADL2_Display_Sharpness_Caps
++@ stub ADL2_Display_Sharpness_Get
++@ stub ADL2_Display_Sharpness_Info_Get
++@ stub ADL2_Display_Sharpness_Set
++@ stub ADL2_Display_Size_Get
++@ stub ADL2_Display_Size_Set
++@ stub ADL2_Display_SourceContentAttribute_Get
++@ stub ADL2_Display_SourceContentAttribute_Set
++@ stub ADL2_Display_SplitDisplay_Caps
++@ stub ADL2_Display_SplitDisplay_Get
++@ stub ADL2_Display_SplitDisplay_RestoreDesktopConfiguration
++@ stub ADL2_Display_SplitDisplay_Set
++@ stub ADL2_Display_SupportedColorDepth_Get
++@ stub ADL2_Display_SupportedPixelFormat_Get
++@ stub ADL2_Display_SwitchingCapability_Get
++@ stub ADL2_Display_TVCaps_Get
++@ stub ADL2_Display_TargetTimingX2_Get
++@ stub ADL2_Display_TargetTiming_Get
++@ stub ADL2_Display_UnderScan_Auto_Get
++@ stub ADL2_Display_UnderScan_Auto_Set
++@ stub ADL2_Display_UnderscanState_Get
++@ stub ADL2_Display_UnderscanState_Set
++@ stub ADL2_Display_UnderscanSupport_Get
++@ stub ADL2_Display_Underscan_Get
++@ stub ADL2_Display_Underscan_Set
++@ stub ADL2_Display_Vector_Get
++@ stub ADL2_Display_ViewPort_Cap
++@ stub ADL2_Display_ViewPort_Get
++@ stub ADL2_Display_ViewPort_Set
++@ stub ADL2_Display_VirtualType_Get
++@ stub ADL2_Display_WriteAndReadI2C
++@ stub ADL2_Display_WriteAndReadI2CLargePayload
++@ stub ADL2_Display_WriteAndReadI2CRev_Get
++@ stub ADL2_ElmCompatibilityMode_Caps
++@ stub ADL2_ElmCompatibilityMode_Status_Get
++@ stub ADL2_ElmCompatibilityMode_Status_Set
++@ stub ADL2_ExclusiveModeGet
++@ stub ADL2_FPS_Caps
++@ stub ADL2_FPS_Settings_Get
++@ stub ADL2_FPS_Settings_Reset
++@ stub ADL2_FPS_Settings_Set
++@ stub ADL2_Feature_Settings_Get
++@ stub ADL2_Feature_Settings_Set
++@ stub ADL2_Flush_Driver_Data
++@ stub ADL2_GPUVMPageSize_Info_Get
++@ stub ADL2_GPUVMPageSize_Info_Set
++@ stub ADL2_GPUVerInfo_Get
++@ stub ADL2_GcnAsicInfo_Get
++@ stub ADL2_Graphics_IsDetachableGraphicsPlatform_Get
++@ stub ADL2_Graphics_IsGfx9AndAbove
++@ stub ADL2_Graphics_MantleVersion_Get
++@ cdecl ADL2_Graphics_Platform_Get(ptr ptr)
++@ cdecl ADL2_Graphics_VersionsX2_Get(ptr ptr)
++@ cdecl ADL2_Graphics_Versions_Get(ptr ptr)
++@ stub ADL2_Graphics_VulkanVersion_Get
++@ stub ADL2_HybridGraphicsGPU_Set
++@ stub ADL2_MGPUSLS_Status_Set
++@ stub ADL2_MMD_FeatureList_Get
++@ stub ADL2_MMD_FeatureValuesX2_Get
++@ stub ADL2_MMD_FeatureValuesX2_Set
++@ stub ADL2_MMD_FeatureValues_Get
++@ stub ADL2_MMD_FeatureValues_Set
++@ stub ADL2_MMD_FeaturesX2_Caps
++@ stub ADL2_MMD_Features_Caps
++@ stub ADL2_MMD_VideoAdjustInfo_Get
++@ stub ADL2_MMD_VideoAdjustInfo_Set
++@ stub ADL2_MMD_VideoColor_Caps
++@ stub ADL2_MMD_VideoColor_Get
++@ stub ADL2_MMD_VideoColor_Set
++@ stub ADL2_MMD_Video_Caps
++@ stub ADL2_Main_ControlX2_Create
++@ cdecl ADL2_Main_Control_Create(ptr long ptr)
++@ cdecl ADL2_Main_Control_Destroy(ptr)
++@ stub ADL2_Main_Control_GetProcAddress
++@ stub ADL2_Main_Control_IsFunctionValid
++@ stub ADL2_Main_Control_Refresh
++@ stub ADL2_Main_LogDebug_Set
++@ stub ADL2_Main_LogError_Set
++@ stub ADL2_New_QueryPMLogData_Get
++@ stub ADL2_Overdrive5_CurrentActivity_Get
++@ stub ADL2_Overdrive5_FanSpeedInfo_Get
++@ stub ADL2_Overdrive5_FanSpeedToDefault_Set
++@ stub ADL2_Overdrive5_FanSpeed_Get
++@ stub ADL2_Overdrive5_FanSpeed_Set
++@ stub ADL2_Overdrive5_ODParameters_Get
++@ stub ADL2_Overdrive5_ODPerformanceLevels_Get
++@ stub ADL2_Overdrive5_ODPerformanceLevels_Set
++@ stub ADL2_Overdrive5_PowerControlAbsValue_Caps
++@ stub ADL2_Overdrive5_PowerControlAbsValue_Get
++@ stub ADL2_Overdrive5_PowerControlAbsValue_Set
++@ stub ADL2_Overdrive5_PowerControlInfo_Get
++@ stub ADL2_Overdrive5_PowerControl_Caps
++@ stub ADL2_Overdrive5_PowerControl_Get
++@ stub ADL2_Overdrive5_PowerControl_Set
++@ stub ADL2_Overdrive5_Temperature_Get
++@ stub ADL2_Overdrive5_ThermalDevices_Enum
++@ stub ADL2_Overdrive6_AdvancedFan_Caps
++@ stub ADL2_Overdrive6_CapabilitiesEx_Get
++@ stub ADL2_Overdrive6_Capabilities_Get
++@ stub ADL2_Overdrive6_ControlI2C
++@ stub ADL2_Overdrive6_CurrentPower_Get
++@ stub ADL2_Overdrive6_CurrentStatus_Get
++@ stub ADL2_Overdrive6_FanPWMLimitData_Get
++@ stub ADL2_Overdrive6_FanPWMLimitData_Set
++@ stub ADL2_Overdrive6_FanPWMLimitRangeInfo_Get
++@ stub ADL2_Overdrive6_FanSpeed_Get
++@ stub ADL2_Overdrive6_FanSpeed_Reset
++@ stub ADL2_Overdrive6_FanSpeed_Set
++@ stub ADL2_Overdrive6_FuzzyController_Caps
++@ stub ADL2_Overdrive6_MaxClockAdjust_Get
++@ stub ADL2_Overdrive6_PowerControlInfo_Get
++@ stub ADL2_Overdrive6_PowerControlInfo_Get_X2
++@ stub ADL2_Overdrive6_PowerControl_Caps
++@ stub ADL2_Overdrive6_PowerControl_Get
++@ stub ADL2_Overdrive6_PowerControl_Set
++@ stub ADL2_Overdrive6_StateEx_Get
++@ stub ADL2_Overdrive6_StateEx_Set
++@ stub ADL2_Overdrive6_StateInfo_Get
++@ stub ADL2_Overdrive6_State_Reset
++@ stub ADL2_Overdrive6_State_Set
++@ stub ADL2_Overdrive6_TargetTemperatureData_Get
++@ stub ADL2_Overdrive6_TargetTemperatureData_Set
++@ stub ADL2_Overdrive6_TargetTemperatureRangeInfo_Get
++@ stub ADL2_Overdrive6_TemperatureEx_Get
++@ stub ADL2_Overdrive6_Temperature_Get
++@ stub ADL2_Overdrive6_ThermalController_Caps
++@ stub ADL2_Overdrive6_ThermalLimitUnlock_Get
++@ stub ADL2_Overdrive6_ThermalLimitUnlock_Set
++@ stub ADL2_Overdrive6_VoltageControlInfo_Get
++@ stub ADL2_Overdrive6_VoltageControl_Get
++@ stub ADL2_Overdrive6_VoltageControl_Set
++@ stub ADL2_Overdrive8_Current_SettingX2_Get
++@ stub ADL2_Overdrive8_Current_SettingX3_Get
++@ stub ADL2_Overdrive8_Current_Setting_Get
++@ stub ADL2_Overdrive8_Init_SettingX2_Get
++@ stub ADL2_Overdrive8_Init_Setting_Get
++@ stub ADL2_Overdrive8_PMLogSenorRange_Caps
++@ stub ADL2_Overdrive8_PMLogSenorType_Support_Get
++@ stub ADL2_Overdrive8_PMLog_ShareMemory_Read
++@ stub ADL2_Overdrive8_PMLog_ShareMemory_Start
++@ stub ADL2_Overdrive8_PMLog_ShareMemory_Stop
++@ stub ADL2_Overdrive8_PMLog_ShareMemory_Support
++@ stub ADL2_Overdrive8_Setting_Set
++@ stub ADL2_OverdriveN_AutoWattman_Caps
++@ stub ADL2_OverdriveN_AutoWattman_Get
++@ stub ADL2_OverdriveN_AutoWattman_Set
++@ stub ADL2_OverdriveN_CapabilitiesX2_Get
++@ stub ADL2_OverdriveN_Capabilities_Get
++@ stub ADL2_OverdriveN_CountOfEvents_Get
++@ stub ADL2_OverdriveN_FanControl_Get
++@ stub ADL2_OverdriveN_FanControl_Set
++@ stub ADL2_OverdriveN_MemoryClocksX2_Get
++@ stub ADL2_OverdriveN_MemoryClocksX2_Set
++@ stub ADL2_OverdriveN_MemoryClocks_Get
++@ stub ADL2_OverdriveN_MemoryClocks_Set
++@ stub ADL2_OverdriveN_MemoryTimingLevel_Get
++@ stub ADL2_OverdriveN_MemoryTimingLevel_Set
++@ stub ADL2_OverdriveN_PerformanceStatus_Get
++@ stub ADL2_OverdriveN_PowerLimit_Get
++@ stub ADL2_OverdriveN_PowerLimit_Set
++@ stub ADL2_OverdriveN_SCLKAutoOverClock_Get
++@ stub ADL2_OverdriveN_SCLKAutoOverClock_Set
++@ stub ADL2_OverdriveN_SettingsExt_Get
++@ stub ADL2_OverdriveN_SettingsExt_Set
++@ stub ADL2_OverdriveN_SystemClocksX2_Get
++@ stub ADL2_OverdriveN_SystemClocksX2_Set
++@ stub ADL2_OverdriveN_SystemClocks_Get
++@ stub ADL2_OverdriveN_SystemClocks_Set
++@ cdecl ADL2_OverdriveN_Temperature_Get(ptr long long ptr)
++@ stub ADL2_OverdriveN_Test_Set
++@ stub ADL2_OverdriveN_ThrottleNotification_Get
++@ stub ADL2_OverdriveN_ZeroRPMFan_Get
++@ stub ADL2_OverdriveN_ZeroRPMFan_Set
++@ cdecl ADL2_Overdrive_Caps(ptr long ptr ptr ptr)
++@ stub ADL2_PPLogSettings_Get
++@ stub ADL2_PPLogSettings_Set
++@ stub ADL2_PPW_Caps
++@ stub ADL2_PPW_Status_Get
++@ stub ADL2_PPW_Status_Set
++@ stub ADL2_PageMigration_Settings_Get
++@ stub ADL2_PageMigration_Settings_Set
++@ stub ADL2_PerGPU_GDEvent_Register
++@ stub ADL2_PerGPU_GDEvent_UnRegister
++@ stub ADL2_PerfTuning_Status_Get
++@ stub ADL2_PerfTuning_Status_Set
++@ stub ADL2_PerformanceTuning_Caps
++@ stub ADL2_PowerStates_Get
++@ stub ADL2_PowerXpress_AncillaryDevices_Get
++@ stub ADL2_PowerXpress_Config_Caps
++@ stub ADL2_PowerXpress_Configuration_Get
++@ stub ADL2_PowerXpress_ExtendedBatteryMode_Caps
++@ stub ADL2_PowerXpress_ExtendedBatteryMode_Get
++@ stub ADL2_PowerXpress_ExtendedBatteryMode_Set
++@ stub ADL2_PowerXpress_LongIdleDetect_Get
++@ stub ADL2_PowerXpress_LongIdleDetect_Set
++@ stub ADL2_PowerXpress_PowerControlMode_Get
++@ stub ADL2_PowerXpress_PowerControlMode_Set
++@ stub ADL2_PowerXpress_Scheme_Get
++@ stub ADL2_PowerXpress_Scheme_Set
++@ stub ADL2_RIS_Settings_Get
++@ stub ADL2_RIS_Settings_Set
++@ stub ADL2_RegisterEvent
++@ stub ADL2_RegisterEventX2
++@ stub ADL2_Remap
++@ stub ADL2_RemoteDisplay_Destroy
++@ stub ADL2_RemoteDisplay_Display_Acquire
++@ stub ADL2_RemoteDisplay_Display_Release
++@ stub ADL2_RemoteDisplay_Display_Release_All
++@ stub ADL2_RemoteDisplay_Hdcp20_Create
++@ stub ADL2_RemoteDisplay_Hdcp20_Destroy
++@ stub ADL2_RemoteDisplay_Hdcp20_Notify
++@ stub ADL2_RemoteDisplay_Hdcp20_Process
++@ stub ADL2_RemoteDisplay_IEPort_Set
++@ stub ADL2_RemoteDisplay_Initialize
++@ stub ADL2_RemoteDisplay_Nofitiation_Register
++@ stub ADL2_RemoteDisplay_Notification_UnRegister
++@ stub ADL2_RemoteDisplay_Support_Caps
++@ stub ADL2_RemoteDisplay_VirtualWirelessAdapter_InUse_Get
++@ stub ADL2_RemoteDisplay_VirtualWirelessAdapter_Info_Get
++@ stub ADL2_RemoteDisplay_VirtualWirelessAdapter_RadioState_Get
++@ stub ADL2_RemoteDisplay_VirtualWirelessAdapter_WPSSetting_Change
++@ stub ADL2_RemoteDisplay_VirtualWirelessAdapter_WPSSetting_Get
++@ stub ADL2_RemoteDisplay_WFDDeviceInfo_Get
++@ stub ADL2_RemoteDisplay_WFDDeviceName_Change
++@ stub ADL2_RemoteDisplay_WFDDevice_StatusInfo_Get
++@ stub ADL2_RemoteDisplay_WFDDiscover_Start
++@ stub ADL2_RemoteDisplay_WFDDiscover_Stop
++@ stub ADL2_RemoteDisplay_WFDLink_Connect
++@ stub ADL2_RemoteDisplay_WFDLink_Creation_Accept
++@ stub ADL2_RemoteDisplay_WFDLink_Disconnect
++@ stub ADL2_RemoteDisplay_WFDLink_WPS_Process
++@ stub ADL2_RemoteDisplay_WFDWDSPSettings_Set
++@ stub ADL2_RemoteDisplay_WirelessDisplayEnableDisable_Commit
++@ stub ADL2_RemotePlay_ControlFlags_Set
++@ stub ADL2_ScreenPoint_AudioMappingInfo_Get
++@ stub ADL2_Send
++@ stub ADL2_SendX2
++@ stub ADL2_Stereo3D_2DPackedFormat_Set
++@ stub ADL2_Stereo3D_3DCursorOffset_Get
++@ stub ADL2_Stereo3D_3DCursorOffset_Set
++@ stub ADL2_Stereo3D_CurrentFormat_Get
++@ stub ADL2_Stereo3D_Info_Get
++@ stub ADL2_Stereo3D_Modes_Get
++@ stub ADL2_SwitchableGraphics_Applications_Get
++@ stub ADL2_TV_Standard_Get
++@ stub ADL2_TV_Standard_Set
++@ stub ADL2_TurboSyncSupport_Get
++@ stub ADL2_UnRegisterEvent
++@ stub ADL2_UnRegisterEventX2
++@ stub ADL2_User_Settings_Notify
++@ stub ADL2_WS_Overdrive_Caps
++@ stub ADL2_Win_IsHybridAI
++@ stub ADL2_Workstation_8BitGrayscale_Get
++@ stub ADL2_Workstation_8BitGrayscale_Set
++@ stub ADL2_Workstation_AdapterNumOfGLSyncConnectors_Get
++@ stub ADL2_Workstation_Caps
++@ stub ADL2_Workstation_DeepBitDepthX2_Get
++@ stub ADL2_Workstation_DeepBitDepthX2_Set
++@ stub ADL2_Workstation_DeepBitDepth_Get
++@ stub ADL2_Workstation_DeepBitDepth_Set
++@ stub ADL2_Workstation_DisplayGLSyncMode_Get
++@ stub ADL2_Workstation_DisplayGLSyncMode_Set
++@ stub ADL2_Workstation_DisplayGenlockCapable_Get
++@ stub ADL2_Workstation_ECCData_Get
++@ stub ADL2_Workstation_ECCX2_Get
++@ stub ADL2_Workstation_ECC_Caps
++@ stub ADL2_Workstation_ECC_Get
++@ stub ADL2_Workstation_ECC_Set
++@ stub ADL2_Workstation_GLSyncCounters_Get
++@ stub ADL2_Workstation_GLSyncGenlockConfiguration_Get
++@ stub ADL2_Workstation_GLSyncGenlockConfiguration_Set
++@ stub ADL2_Workstation_GLSyncModuleDetect_Get
++@ stub ADL2_Workstation_GLSyncModuleInfo_Get
++@ stub ADL2_Workstation_GLSyncPortState_Get
++@ stub ADL2_Workstation_GLSyncPortState_Set
++@ stub ADL2_Workstation_GLSyncSupportedTopology_Get
++@ stub ADL2_Workstation_GlobalEDIDPersistence_Get
++@ stub ADL2_Workstation_GlobalEDIDPersistence_Set
++@ stub ADL2_Workstation_LoadBalancing_Caps
++@ stub ADL2_Workstation_LoadBalancing_Get
++@ stub ADL2_Workstation_LoadBalancing_Set
++@ stub ADL2_Workstation_RAS_ErrorCounts_Get
++@ stub ADL2_Workstation_RAS_ErrorCounts_Reset
++@ stub ADL2_Workstation_SDISegmentList_Get
++@ stub ADL2_Workstation_SDI_Caps
++@ stub ADL2_Workstation_SDI_Get
++@ stub ADL2_Workstation_SDI_Set
++@ stub ADL2_Workstation_Stereo_Get
++@ stub ADL2_Workstation_Stereo_Set
++@ stub ADL2_Workstation_UnsupportedDisplayModes_Enable
++@ stub ADL_ADC_CurrentProfileFromDrv_Get
++@ stub ADL_ADC_Display_AdapterDeviceProfileEx_Get
++@ stub ADL_ADC_DrvDataToProfile_Copy
++@ stub ADL_ADC_FindClosestMode_Get
++@ stub ADL_ADC_IsDevModeEqual_Get
++@ stub ADL_ADC_Profile_Apply
++@ stub ADL_APO_AudioDelayAdjustmentInfo_Get
++@ stub ADL_APO_AudioDelay_Restore
++@ stub ADL_APO_AudioDelay_Set
++@ stub ADL_AdapterLimitation_Caps
++@ stub ADL_AdapterX2_Caps
++@ cdecl ADL_Adapter_ASICFamilyType_Get(long ptr ptr)
++@ stub ADL_Adapter_ASICInfo_Get
++@ stub ADL_Adapter_Accessibility_Get
++@ stub ADL_Adapter_Active_Get
++@ stub ADL_Adapter_Active_Set
++@ stub ADL_Adapter_Active_SetPrefer
++@ stub ADL_Adapter_AdapterInfoX2_Get
++@ cdecl ADL_Adapter_AdapterInfo_Get(ptr long)
++@ stub ADL_Adapter_AdapterList_Disable
++@ stub ADL_Adapter_Aspects_Get
++@ stub ADL_Adapter_AudioChannelSplitConfiguration_Get
++@ stub ADL_Adapter_AudioChannelSplit_Disable
++@ stub ADL_Adapter_AudioChannelSplit_Enable
++@ stub ADL_Adapter_BigSw_Info_Get
++@ stub ADL_Adapter_BlackAndWhiteLevelSupport_Get
++@ stub ADL_Adapter_BlackAndWhiteLevel_Get
++@ stub ADL_Adapter_BlackAndWhiteLevel_Set
++@ stub ADL_Adapter_BoardLayout_Get
++@ stub ADL_Adapter_Caps
++@ stub ADL_Adapter_ChipSetInfo_Get
++@ stub ADL_Adapter_ConfigMemory_Cap
++@ stub ADL_Adapter_ConfigMemory_Get
++@ stub ADL_Adapter_ConfigureState_Get
++@ stub ADL_Adapter_ConnectionData_Get
++@ stub ADL_Adapter_ConnectionData_Remove
++@ stub ADL_Adapter_ConnectionData_Set
++@ stub ADL_Adapter_ConnectionState_Get
++@ stub ADL_Adapter_CrossDisplayPlatformInfo_Get
++@ stub ADL_Adapter_CrossdisplayAdapterRole_Caps
++@ stub ADL_Adapter_CrossdisplayInfoX2_Set
++@ stub ADL_Adapter_CrossdisplayInfo_Get
++@ stub ADL_Adapter_CrossdisplayInfo_Set
++@ stub ADL_Adapter_CrossfireX2_Get
++@ cdecl ADL_Adapter_Crossfire_Caps(long ptr ptr ptr)
++@ cdecl ADL_Adapter_Crossfire_Get(long ptr ptr)
++@ stub ADL_Adapter_Crossfire_Set
++@ stub ADL_Adapter_DefaultAudioChannelTable_Load
++@ stub ADL_Adapter_DisplayAudioEndpoint_Enable
++@ stub ADL_Adapter_DisplayAudioEndpoint_Mute
++@ stub ADL_Adapter_DisplayAudioInfo_Get
++@ stub ADL_Adapter_DisplayGTCCaps_Get
++@ stub ADL_Adapter_Display_Caps
++@ stub ADL_Adapter_DriverSettings_Get
++@ stub ADL_Adapter_DriverSettings_Set
++@ stub ADL_Adapter_EDIDManagement_Caps
++@ stub ADL_Adapter_EmulationMode_Set
++@ stub ADL_Adapter_ExtInfo_Get
++@ stub ADL_Adapter_Gamma_Get
++@ stub ADL_Adapter_Gamma_Set
++@ stub ADL_Adapter_ID_Get
++@ stub ADL_Adapter_LocalDisplayConfig_Get
++@ stub ADL_Adapter_LocalDisplayConfig_Set
++@ stub ADL_Adapter_LocalDisplayState_Get
++@ stub ADL_Adapter_MaxCursorSize_Get
++@ stub ADL_Adapter_MemoryInfo2_Get
++@ cdecl ADL_Adapter_MemoryInfo_Get(long ptr)
++@ stub ADL_Adapter_MirabilisSupport_Get
++@ stub ADL_Adapter_ModeSwitch
++@ stub ADL_Adapter_ModeTimingOverride_Caps
++@ stub ADL_Adapter_Modes_ReEnumerate
++@ stub ADL_Adapter_NumberOfActivatableSources_Get
++@ cdecl ADL_Adapter_NumberOfAdapters_Get(ptr)
++@ cdecl ADL_Adapter_ObservedClockInfo_Get(long ptr ptr)
++@ stub ADL_Adapter_ObservedGameClockInfo_Get
++@ stub ADL_Adapter_Primary_Get
++@ stub ADL_Adapter_Primary_Set
++@ stub ADL_Adapter_RegValueInt_Get
++@ stub ADL_Adapter_RegValueInt_Set
++@ stub ADL_Adapter_RegValueString_Get
++@ stub ADL_Adapter_RegValueString_Set
++@ stub ADL_Adapter_SWInfo_Get
++@ stub ADL_Adapter_Speed_Caps
++@ stub ADL_Adapter_Speed_Get
++@ stub ADL_Adapter_Speed_Set
++@ stub ADL_Adapter_SupportedConnections_Get
++@ stub ADL_Adapter_Tear_Free_Cap
++@ stub ADL_Adapter_VariBrightEnable_Set
++@ stub ADL_Adapter_VariBrightLevel_Get
++@ stub ADL_Adapter_VariBrightLevel_Set
++@ stub ADL_Adapter_VariBright_Caps
++@ stub ADL_Adapter_VideoBiosInfo_Get
++@ stub ADL_Adapter_VideoTheaterModeInfo_Get
++@ stub ADL_Adapter_VideoTheaterModeInfo_Set
++@ stub ADL_ApplicationProfiles_Applications_Get
++@ stub ADL_ApplicationProfiles_ConvertToCompact
++@ stub ADL_ApplicationProfiles_DriverAreaPrivacy_Get
++@ stub ADL_ApplicationProfiles_GetCustomization
++@ stub ADL_ApplicationProfiles_HitListsX2_Get
++@ stub ADL_ApplicationProfiles_HitLists_Get
++@ stub ADL_ApplicationProfiles_ProfileApplicationX2_Assign
++@ stub ADL_ApplicationProfiles_ProfileApplication_Assign
++@ stub ADL_ApplicationProfiles_ProfileOfAnApplicationX2_Search
++@ stub ADL_ApplicationProfiles_ProfileOfAnApplication_InMemorySearch
++@ stub ADL_ApplicationProfiles_ProfileOfAnApplication_Search
++@ stub ADL_ApplicationProfiles_Profile_Create
++@ stub ADL_ApplicationProfiles_Profile_Exist
++@ stub ADL_ApplicationProfiles_Profile_Remove
++@ stub ADL_ApplicationProfiles_PropertyType_Get
++@ stub ADL_ApplicationProfiles_Release_Get
++@ stub ADL_ApplicationProfiles_RemoveApplication
++@ stub ADL_ApplicationProfiles_StatusInfo_Get
++@ stub ADL_ApplicationProfiles_System_Reload
++@ stub ADL_ApplicationProfiles_User_Load
++@ stub ADL_ApplicationProfiles_User_Unload
++@ stub ADL_Audio_CurrentSampleRate_Get
++@ stub ADL_CDS_UnsafeMode_Set
++@ stub ADL_CV_DongleSettings_Get
++@ stub ADL_CV_DongleSettings_Reset
++@ stub ADL_CV_DongleSettings_Set
++@ stub ADL_DFP_AllowOnlyCETimings_Get
++@ stub ADL_DFP_AllowOnlyCETimings_Set
++@ stub ADL_DFP_BaseAudioSupport_Get
++@ stub ADL_DFP_GPUScalingEnable_Get
++@ stub ADL_DFP_GPUScalingEnable_Set
++@ stub ADL_DFP_HDMISupport_Get
++@ stub ADL_DFP_MVPUAnalogSupport_Get
++@ stub ADL_DFP_PixelFormat_Caps
++@ stub ADL_DFP_PixelFormat_Get
++@ stub ADL_DFP_PixelFormat_Set
++@ stub ADL_DisplayScaling_Set
++@ stub ADL_Display_AdapterID_Get
++@ stub ADL_Display_AdjustCaps_Get
++@ stub ADL_Display_AdjustmentCoherent_Get
++@ stub ADL_Display_AdjustmentCoherent_Set
++@ stub ADL_Display_AudioMappingInfo_Get
++@ stub ADL_Display_AvivoColor_Get
++@ stub ADL_Display_AvivoCurrentColor_Set
++@ stub ADL_Display_AvivoDefaultColor_Set
++@ stub ADL_Display_BackLight_Get
++@ stub ADL_Display_BackLight_Set
++@ stub ADL_Display_BezelOffsetSteppingSize_Get
++@ stub ADL_Display_BezelOffset_Set
++@ stub ADL_Display_BezelSupported_Validate
++@ stub ADL_Display_Capabilities_Get
++@ stub ADL_Display_ColorCaps_Get
++@ stub ADL_Display_ColorDepth_Get
++@ stub ADL_Display_ColorDepth_Set
++@ stub ADL_Display_ColorTemperatureSource_Get
++@ stub ADL_Display_ColorTemperatureSource_Set
++@ stub ADL_Display_Color_Get
++@ stub ADL_Display_Color_Set
++@ stub ADL_Display_ConnectedDisplays_Get
++@ stub ADL_Display_ContainerID_Get
++@ stub ADL_Display_ControllerOverlayAdjustmentCaps_Get
++@ stub ADL_Display_ControllerOverlayAdjustmentData_Get
++@ stub ADL_Display_ControllerOverlayAdjustmentData_Set
++@ stub ADL_Display_CurrentPixelClock_Get
++@ stub ADL_Display_CustomizedModeListNum_Get
++@ stub ADL_Display_CustomizedModeList_Get
++@ stub ADL_Display_CustomizedMode_Add
++@ stub ADL_Display_CustomizedMode_Delete
++@ stub ADL_Display_CustomizedMode_Validate
++@ stub ADL_Display_DCE_Get
++@ stub ADL_Display_DCE_Set
++@ stub ADL_Display_DDCBlockAccess_Get
++@ stub ADL_Display_DDCInfo2_Get
++@ stub ADL_Display_DDCInfo_Get
++@ stub ADL_Display_Deflicker_Get
++@ stub ADL_Display_Deflicker_Set
++@ stub ADL_Display_DeviceConfig_Get
++@ stub ADL_Display_DisplayContent_Cap
++@ stub ADL_Display_DisplayContent_Get
++@ stub ADL_Display_DisplayContent_Set
++@ cdecl ADL_Display_DisplayInfo_Get(long long ptr long)
++@ cdecl ADL_Display_DisplayMapConfig_Get(long ptr ptr ptr ptr long)
++@ stub ADL_Display_DisplayMapConfig_PossibleAddAndRemove
++@ stub ADL_Display_DisplayMapConfig_Set
++@ stub ADL_Display_DisplayMapConfig_Validate
++@ stub ADL_Display_DitherState_Get
++@ stub ADL_Display_DitherState_Set
++@ stub ADL_Display_Downscaling_Caps
++@ stub ADL_Display_DpMstInfo_Get
++@ stub ADL_Display_EdidData_Get
++@ stub ADL_Display_EdidData_Set
++@ stub ADL_Display_EnumDisplays_Get
++@ stub ADL_Display_FilterSVideo_Get
++@ stub ADL_Display_FilterSVideo_Set
++@ stub ADL_Display_ForcibleDisplay_Get
++@ stub ADL_Display_ForcibleDisplay_Set
++@ stub ADL_Display_FormatsOverride_Get
++@ stub ADL_Display_FormatsOverride_Set
++@ stub ADL_Display_FreeSyncState_Get
++@ stub ADL_Display_FreeSyncState_Set
++@ stub ADL_Display_FreeSync_Cap
++@ stub ADL_Display_GamutMapping_Get
++@ stub ADL_Display_GamutMapping_Reset
++@ stub ADL_Display_GamutMapping_Set
++@ stub ADL_Display_Gamut_Caps
++@ stub ADL_Display_Gamut_Get
++@ stub ADL_Display_Gamut_Set
++@ stub ADL_Display_ImageExpansion_Get
++@ stub ADL_Display_ImageExpansion_Set
++@ stub ADL_Display_InfoPacket_Get
++@ stub ADL_Display_InfoPacket_Set
++@ stub ADL_Display_LCDRefreshRateCapability_Get
++@ stub ADL_Display_LCDRefreshRateOptions_Get
++@ stub ADL_Display_LCDRefreshRateOptions_Set
++@ stub ADL_Display_LCDRefreshRate_Get
++@ stub ADL_Display_LCDRefreshRate_Set
++@ stub ADL_Display_Limits_Get
++@ stub ADL_Display_MVPUCaps_Get
++@ cdecl ADL_Display_MVPUStatus_Get(long ptr)
++@ stub ADL_Display_ModeTimingOverrideInfo_Get
++@ stub ADL_Display_ModeTimingOverrideListX2_Get
++@ stub ADL_Display_ModeTimingOverrideList_Get
++@ stub ADL_Display_ModeTimingOverrideX2_Get
++@ stub ADL_Display_ModeTimingOverride_Delete
++@ stub ADL_Display_ModeTimingOverride_Get
++@ stub ADL_Display_ModeTimingOverride_Set
++@ stub ADL_Display_Modes_Get
++@ stub ADL_Display_Modes_Set
++@ stub ADL_Display_MonitorPowerState_Set
++@ stub ADL_Display_NativeAUXChannel_Access
++@ stub ADL_Display_NeedWorkaroundFor5Clone_Get
++@ stub ADL_Display_NumberOfDisplays_Get
++@ stub ADL_Display_ODClockConfig_Set
++@ cdecl ADL_Display_ODClockInfo_Get(long ptr)
++@ stub ADL_Display_Overlap_Set
++@ stub ADL_Display_Overscan_Get
++@ stub ADL_Display_Overscan_Set
++@ stub ADL_Display_PixelClockAllowableRange_Set
++@ stub ADL_Display_PixelClockCaps_Get
++@ stub ADL_Display_PixelFormat_Get
++@ stub ADL_Display_PixelFormat_Set
++@ stub ADL_Display_Position_Get
++@ stub ADL_Display_Position_Set
++@ stub ADL_Display_PossibleMapping_Get
++@ stub ADL_Display_PossibleMode_Get
++@ stub ADL_Display_PowerXpressActiveGPU_Get
++@ stub ADL_Display_PowerXpressActiveGPU_Set
++@ stub ADL_Display_PowerXpressActvieGPUR2_Get
++@ stub ADL_Display_PowerXpressVersion_Get
++@ stub ADL_Display_PowerXpress_AutoSwitchConfig_Get
++@ stub ADL_Display_PowerXpress_AutoSwitchConfig_Set
++@ stub ADL_Display_PreservedAspectRatio_Get
++@ stub ADL_Display_PreservedAspectRatio_Set
++@ stub ADL_Display_Property_Get
++@ stub ADL_Display_Property_Set
++@ stub ADL_Display_RcDisplayAdjustment
++@ stub ADL_Display_ReGammaCoefficients_Get
++@ stub ADL_Display_ReGammaCoefficients_Set
++@ stub ADL_Display_ReducedBlanking_Get
++@ stub ADL_Display_ReducedBlanking_Set
++@ stub ADL_Display_RegammaR1_Get
++@ stub ADL_Display_RegammaR1_Set
++@ stub ADL_Display_Regamma_Get
++@ stub ADL_Display_Regamma_Set
++@ stub ADL_Display_SLSGrid_Caps
++@ stub ADL_Display_SLSMapConfigX2_Get
++@ stub ADL_Display_SLSMapConfig_Create
++@ stub ADL_Display_SLSMapConfig_Delete
++@ stub ADL_Display_SLSMapConfig_Get
++@ stub ADL_Display_SLSMapConfig_Rearrange
++@ stub ADL_Display_SLSMapConfig_SetState
++@ stub ADL_Display_SLSMapIndexList_Get
++@ stub ADL_Display_SLSMapIndex_Get
++@ stub ADL_Display_SLSMiddleMode_Get
++@ stub ADL_Display_SLSMiddleMode_Set
++@ stub ADL_Display_SLSRecords_Get
++@ stub ADL_Display_Sharpness_Caps
++@ stub ADL_Display_Sharpness_Get
++@ stub ADL_Display_Sharpness_Info_Get
++@ stub ADL_Display_Sharpness_Set
++@ stub ADL_Display_Size_Get
++@ stub ADL_Display_Size_Set
++@ stub ADL_Display_SourceContentAttribute_Get
++@ stub ADL_Display_SourceContentAttribute_Set
++@ stub ADL_Display_SplitDisplay_Caps
++@ stub ADL_Display_SplitDisplay_Get
++@ stub ADL_Display_SplitDisplay_RestoreDesktopConfiguration
++@ stub ADL_Display_SplitDisplay_Set
++@ stub ADL_Display_SupportedColorDepth_Get
++@ stub ADL_Display_SupportedPixelFormat_Get
++@ stub ADL_Display_SwitchingCapability_Get
++@ stub ADL_Display_TVCaps_Get
++@ stub ADL_Display_TargetTiming_Get
++@ stub ADL_Display_UnderScan_Auto_Get
++@ stub ADL_Display_UnderScan_Auto_Set
++@ stub ADL_Display_Underscan_Get
++@ stub ADL_Display_Underscan_Set
++@ stub ADL_Display_Vector_Get
++@ stub ADL_Display_ViewPort_Cap
++@ stub ADL_Display_ViewPort_Get
++@ stub ADL_Display_ViewPort_Set
++@ stub ADL_Display_WriteAndReadI2C
++@ stub ADL_Display_WriteAndReadI2CLargePayload
++@ stub ADL_Display_WriteAndReadI2CRev_Get
++@ stub ADL_Flush_Driver_Data
++@ cdecl ADL_Graphics_Platform_Get(ptr)
++@ cdecl ADL_Graphics_Versions_Get(ptr)
++@ stub ADL_MMD_FeatureList_Get
++@ stub ADL_MMD_FeatureValuesX2_Get
++@ stub ADL_MMD_FeatureValuesX2_Set
++@ stub ADL_MMD_FeatureValues_Get
++@ stub ADL_MMD_FeatureValues_Set
++@ stub ADL_MMD_FeaturesX2_Caps
++@ stub ADL_MMD_Features_Caps
++@ stub ADL_MMD_VideoAdjustInfo_Get
++@ stub ADL_MMD_VideoAdjustInfo_Set
++@ stub ADL_MMD_VideoColor_Caps
++@ stub ADL_MMD_VideoColor_Get
++@ stub ADL_MMD_VideoColor_Set
++@ stub ADL_MMD_Video_Caps
++@ stub ADL_Main_ControlX2_Create
++@ cdecl ADL_Main_Control_Create(ptr long)
++@ cdecl ADL_Main_Control_Destroy()
++@ stub ADL_Main_Control_GetProcAddress
++@ stub ADL_Main_Control_IsFunctionValid
++@ stub ADL_Main_Control_Refresh
++@ stub ADL_Main_LogDebug_Set
++@ stub ADL_Main_LogError_Set
++@ stub ADL_Overdrive5_CurrentActivity_Get
++@ stub ADL_Overdrive5_FanSpeedInfo_Get
++@ stub ADL_Overdrive5_FanSpeedToDefault_Set
++@ stub ADL_Overdrive5_FanSpeed_Get
++@ stub ADL_Overdrive5_FanSpeed_Set
++@ stub ADL_Overdrive5_ODParameters_Get
++@ stub ADL_Overdrive5_ODPerformanceLevels_Get
++@ stub ADL_Overdrive5_ODPerformanceLevels_Set
++@ stub ADL_Overdrive5_PowerControlAbsValue_Caps
++@ stub ADL_Overdrive5_PowerControlAbsValue_Get
++@ stub ADL_Overdrive5_PowerControlAbsValue_Set
++@ stub ADL_Overdrive5_PowerControlInfo_Get
++@ stub ADL_Overdrive5_PowerControl_Caps
++@ stub ADL_Overdrive5_PowerControl_Get
++@ stub ADL_Overdrive5_PowerControl_Set
++@ stub ADL_Overdrive5_Temperature_Get
++@ stub ADL_Overdrive5_ThermalDevices_Enum
++@ stub ADL_Overdrive6_AdvancedFan_Caps
++@ stub ADL_Overdrive6_CapabilitiesEx_Get
++@ stub ADL_Overdrive6_Capabilities_Get
++@ stub ADL_Overdrive6_CurrentStatus_Get
++@ stub ADL_Overdrive6_FanPWMLimitData_Get
++@ stub ADL_Overdrive6_FanPWMLimitData_Set
++@ stub ADL_Overdrive6_FanPWMLimitRangeInfo_Get
++@ stub ADL_Overdrive6_FanSpeed_Get
++@ stub ADL_Overdrive6_FanSpeed_Reset
++@ stub ADL_Overdrive6_FanSpeed_Set
++@ stub ADL_Overdrive6_FuzzyController_Caps
++@ stub ADL_Overdrive6_MaxClockAdjust_Get
++@ stub ADL_Overdrive6_PowerControlInfo_Get
++@ stub ADL_Overdrive6_PowerControl_Caps
++@ stub ADL_Overdrive6_PowerControl_Get
++@ stub ADL_Overdrive6_PowerControl_Set
++@ stub ADL_Overdrive6_StateEx_Get
++@ stub ADL_Overdrive6_StateEx_Set
++@ stub ADL_Overdrive6_StateInfo_Get
++@ stub ADL_Overdrive6_State_Reset
++@ stub ADL_Overdrive6_State_Set
++@ stub ADL_Overdrive6_TargetTemperatureData_Get
++@ stub ADL_Overdrive6_TargetTemperatureData_Set
++@ stub ADL_Overdrive6_TargetTemperatureRangeInfo_Get
++@ stub ADL_Overdrive6_Temperature_Get
++@ stub ADL_Overdrive6_ThermalController_Caps
++@ stub ADL_Overdrive6_ThermalLimitUnlock_Get
++@ stub ADL_Overdrive6_ThermalLimitUnlock_Set
++@ stub ADL_Overdrive6_VoltageControlInfo_Get
++@ stub ADL_Overdrive6_VoltageControl_Get
++@ stub ADL_Overdrive6_VoltageControl_Set
++@ stub ADL_Overdrive_Caps
++@ stub ADL_PowerXpress_AncillaryDevices_Get
++@ stub ADL_PowerXpress_Config_Caps
++@ stub ADL_PowerXpress_ExtendedBatteryMode_Caps
++@ stub ADL_PowerXpress_ExtendedBatteryMode_Get
++@ stub ADL_PowerXpress_ExtendedBatteryMode_Set
++@ stub ADL_PowerXpress_LongIdleDetect_Get
++@ stub ADL_PowerXpress_LongIdleDetect_Set
++@ stub ADL_PowerXpress_PowerControlMode_Get
++@ stub ADL_PowerXpress_PowerControlMode_Set
++@ stub ADL_PowerXpress_Scheme_Get
++@ stub ADL_PowerXpress_Scheme_Set
++@ stub ADL_Remap
++@ stub ADL_RemoteDisplay_Destroy
++@ stub ADL_RemoteDisplay_Display_Acquire
++@ stub ADL_RemoteDisplay_Display_Release
++@ stub ADL_RemoteDisplay_Display_Release_All
++@ stub ADL_RemoteDisplay_Hdcp20_Create
++@ stub ADL_RemoteDisplay_Hdcp20_Destroy
++@ stub ADL_RemoteDisplay_Hdcp20_Notify
++@ stub ADL_RemoteDisplay_Hdcp20_Process
++@ stub ADL_RemoteDisplay_IEPort_Set
++@ stub ADL_RemoteDisplay_Initialize
++@ stub ADL_RemoteDisplay_Nofitiation_Register
++@ stub ADL_RemoteDisplay_Notification_UnRegister
++@ stub ADL_RemoteDisplay_Support_Caps
++@ stub ADL_RemoteDisplay_VirtualWirelessAdapter_InUse_Get
++@ stub ADL_RemoteDisplay_VirtualWirelessAdapter_Info_Get
++@ stub ADL_RemoteDisplay_VirtualWirelessAdapter_RadioState_Get
++@ stub ADL_RemoteDisplay_VirtualWirelessAdapter_WPSSetting_Change
++@ stub ADL_RemoteDisplay_VirtualWirelessAdapter_WPSSetting_Get
++@ stub ADL_RemoteDisplay_WFDDeviceInfo_Get
++@ stub ADL_RemoteDisplay_WFDDeviceName_Change
++@ stub ADL_RemoteDisplay_WFDDevice_StatusInfo_Get
++@ stub ADL_RemoteDisplay_WFDDiscover_Start
++@ stub ADL_RemoteDisplay_WFDDiscover_Stop
++@ stub ADL_RemoteDisplay_WFDLink_Connect
++@ stub ADL_RemoteDisplay_WFDLink_Creation_Accept
++@ stub ADL_RemoteDisplay_WFDLink_Disconnect
++@ stub ADL_RemoteDisplay_WFDLink_WPS_Process
++@ stub ADL_RemoteDisplay_WFDWDSPSettings_Set
++@ stub ADL_RemoteDisplay_WirelessDisplayEnableDisable_Commit
++@ stub ADL_ScreenPoint_AudioMappingInfo_Get
++@ stub ADL_Stereo3D_2DPackedFormat_Set
++@ stub ADL_Stereo3D_3DCursorOffset_Get
++@ stub ADL_Stereo3D_3DCursorOffset_Set
++@ stub ADL_Stereo3D_CurrentFormat_Get
++@ stub ADL_Stereo3D_Info_Get
++@ stub ADL_Stereo3D_Modes_Get
++@ stub ADL_TV_Standard_Get
++@ stub ADL_TV_Standard_Set
++@ stub ADL_Win_IsHybridAI
++@ stub ADL_Workstation_8BitGrayscale_Get
++@ stub ADL_Workstation_8BitGrayscale_Set
++@ stub ADL_Workstation_AdapterNumOfGLSyncConnectors_Get
++@ stub ADL_Workstation_Caps
++@ stub ADL_Workstation_DeepBitDepthX2_Get
++@ stub ADL_Workstation_DeepBitDepthX2_Set
++@ stub ADL_Workstation_DeepBitDepth_Get
++@ stub ADL_Workstation_DeepBitDepth_Set
++@ stub ADL_Workstation_DisplayGLSyncMode_Get
++@ stub ADL_Workstation_DisplayGLSyncMode_Set
++@ stub ADL_Workstation_DisplayGenlockCapable_Get
++@ stub ADL_Workstation_ECCData_Get
++@ stub ADL_Workstation_ECCX2_Get
++@ stub ADL_Workstation_ECC_Caps
++@ stub ADL_Workstation_ECC_Get
++@ stub ADL_Workstation_ECC_Set
++@ stub ADL_Workstation_GLSyncCounters_Get
++@ stub ADL_Workstation_GLSyncGenlockConfiguration_Get
++@ stub ADL_Workstation_GLSyncGenlockConfiguration_Set
++@ stub ADL_Workstation_GLSyncModuleDetect_Get
++@ stub ADL_Workstation_GLSyncModuleInfo_Get
++@ stub ADL_Workstation_GLSyncPortState_Get
++@ stub ADL_Workstation_GLSyncPortState_Set
++@ stub ADL_Workstation_GLSyncSupportedTopology_Get
++@ stub ADL_Workstation_GlobalEDIDPersistence_Get
++@ stub ADL_Workstation_GlobalEDIDPersistence_Set
++@ stub ADL_Workstation_LoadBalancing_Caps
++@ stub ADL_Workstation_LoadBalancing_Get
++@ stub ADL_Workstation_LoadBalancing_Set
++@ stub ADL_Workstation_RAS_Get_Error_Counts
++@ stub ADL_Workstation_RAS_Get_Features
++@ stub ADL_Workstation_RAS_Reset_Error_Counts
++@ stub ADL_Workstation_RAS_Set_Features
++@ stub ADL_Workstation_SDISegmentList_Get
++@ stub ADL_Workstation_SDI_Caps
++@ stub ADL_Workstation_SDI_Get
++@ stub ADL_Workstation_SDI_Set
++@ stub ADL_Workstation_Stereo_Get
++@ stub ADL_Workstation_Stereo_Set
++@ stub ADL_Workstation_UnsupportedDisplayModes_Enable
++@ stub AmdPowerXpressRequestHighPerformance
++@ stub Desktop_Detach
++@ stub Send
++@ stub SendX2
