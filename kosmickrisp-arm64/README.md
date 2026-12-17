@@ -23,6 +23,15 @@ with two sets of patches, applied in this order:
     constant buffer reads, 24.4 to 21 ms there, and null constant buffer descriptors then read a buffer of zeros. A read
     past a bound constant buffer returns the memory after it instead of zero. Also 256 command buffer records, so
     `MESA_KK_DEBUG=cbs` logs all of a frame's.
+  - `0008` a sparse image in a compressed format (BC, ETC2, EAC, ASTC) whose base level is a single block and that has
+    more than one level (4x4, 4x2, 2x2 with 4x4 blocks) gets an ordinary texture with its own storage. It still presents
+    one page of mip tail per layer: binding does nothing, and unbinding a layer's tail zeroes that layer only. It cannot
+    share its page's contents with another image bound to the same memory. As a placement sparse texture on a base M5
+    with macOS 27.3, Metal drops or misreads copies to its smaller levels once level 0 has been written, with no error;
+    the Metal-only test in `tests/kosmickrisp-sparse` shows it for every compressed format, with either sparse API.
+    Forza Horizon 6 has 198 such textures (4x4, three levels, 2D), and one feeds the brightness of painted building
+    walls, which rendered black and glossy close up (highball#636). `HB_KK_SPARSE_ONE_BLOCK=0` turns it off. Test:
+    `tests/kosmickrisp-sparse`.
   - `0011` HDR swapchains reach the display as HDR. The Metal layer asked for extended dynamic range only for float
     formats, so an HDR10 (PQ) swapchain in a 10-bit integer format was shown as SDR: washed out, grey. EDR is now on
     for HDR10 and HLG too, and a PQ layer gets HDR10 metadata when the program sets none (peak `HB_HDR_MAX_NITS`, 1000
