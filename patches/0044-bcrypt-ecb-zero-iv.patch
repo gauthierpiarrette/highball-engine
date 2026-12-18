@@ -1,0 +1,46 @@
+bcrypt: block modes without an IV get a zero IV of one block, so AES-ECB decryption stops dividing by zero.
+
+Wine runs ECB as CBC with no IV and resets the cipher after every block. GnuTLS 3.8.7, the
+library the engines bundle, takes CBC's block size from the IV it was given
+(lib/nettle/cipher.c, _cbc_decrypt passes ctx->iv_size to nettle's cbc_decrypt), and with no
+IV that size is 0. nettle checks length % block_size, so every BCryptDecrypt in ECB mode
+raised EXCEPTION_INT_DIVIDE_BY_ZERO inside libnettle on the unix side, where no Windows
+handler can catch it ("Exception frame is not in stack limits"). ECB encryption takes a
+different nettle path and was already right. AES key unwrap (Rfc3565KeyWrapBlob in
+BCryptImportKey) decrypts with ECB, which is where Astroneer's dedicated server sign-in
+died (gauthierpiarrette/highball#912).
+
+The change gives ECB, CBC and CFB keys that have no vector a zero IV of one block, which is
+what CBC with an empty IV means, and leaves GCM and CCM alone. Measured on x64-crossover26.3-r35
+with a bcrypt.so built from the CrossOver 26.3 sources with and without this change, loaded
+through WINEDLLPATH_PREPEND (tests/bcrypt-aes-ecb): without it ECB decrypt and both RFC 3394
+key unwrap vectors crash; with it ECB encrypt and decrypt match FIPS-197 C.1, and the
+128-bit and 256-bit RFC 3394 vectors unwrap to the expected keys. CBC with an explicit IV
+gives the same results either way. Every installed Intel engine has the crash, r33, r35 and
+the Wine 10 line r30 included.
+
+Upstream: not sent.
+
+diff --git a/dlls/bcrypt/gnutls.c b/dlls/bcrypt/gnutls.c
+index cff9526..3795b95 100644
+--- a/dlls/bcrypt/gnutls.c
++++ b/dlls/bcrypt/gnutls.c
+@@ -682,7 +682,17 @@ static NTSTATUS init_cipher_handle( struct key *key )
+     vector.data = key->u.s.vector;
+     vector.size = key->u.s.vector_len;
+ 
+-    if ((ret = pgnutls_cipher_init( &key_data(key)->cipher, cipher, &secret, key->u.s.vector ? &vector : NULL )))
++    /* GnuTLS takes a block mode's chaining width from the IV it was given, and with none at all
++     * it hands nettle a block size of 0. ECB is emulated with CBC and no IV, so every ECB decrypt
++     * divided by zero. Give block modes without a vector a zero IV of one block. */
++    if (!key->u.s.vector && key->u.s.mode != CHAIN_MODE_GCM && key->u.s.mode != CHAIN_MODE_CCM)
++    {
++        static UCHAR zero_vector[16];
++        vector.data = zero_vector;
++        vector.size = min( key->u.s.block_size, sizeof(zero_vector) );
++    }
++
++    if ((ret = pgnutls_cipher_init( &key_data(key)->cipher, cipher, &secret, vector.data ? &vector : NULL )))
+     {
+         pgnutls_perror( ret );
+         return STATUS_INTERNAL_ERROR;
