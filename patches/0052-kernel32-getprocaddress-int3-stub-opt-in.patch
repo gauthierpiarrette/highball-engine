@@ -1,0 +1,74 @@
+kernel32: GetProcAddress returns an int3 stub for KiUserApcDispatcher and KiUserCallbackDispatcher, opt-in.
+
+EndfieldBase.dll (Tencent's TenProtect "tpshell" protector, which runs before Anti-Cheat Expert)
+looks these two ntdll dispatchers up. dw-proton's original patch is marked "workaround for
+tpshell"; FineWine's analysis is that Wine's dispatchers differ from Windows' in address and
+prologue, and returning a bare int3 gives the protector the breakpoint it expects to catch in its
+own handler.
+
+Opt-in: HB_INT3_KI_DISPATCHERS=1, which a game's recipe sets. The variable is read once per
+process with RtlQueryEnvironmentVariable_U, so GetProcAddress leaves the last error alone. With
+it unset nothing changes, and no program name is checked. x86_64 builds only.
+
+From: Ziia Shi (mkrsym1) and NelloKudo (dw-proton), via stoicswe/Endfield_FineWine at f8f7f23b
+(patches/x64)/stage2-dwproton/misc 0009, 0010. The Endfield.exe check is replaced by the variable.
+Upstream: a HACK, not for WineHQ.
+Verified so far: Arknights: Endfield on 2026-12-12 with the earlier form of PR #64 (M5 Pro,
+macOS 27.2, Highball 0.10.31, DXMT, msync); it played online. This reworked form is to be
+retested on the same Mac before review.
+
+diff --git a/dlls/kernel32/module.c b/dlls/kernel32/module.c
+index ed15e57..9d83dd4 100644
+--- a/dlls/kernel32/module.c
++++ b/dlls/kernel32/module.c
+@@ -262,6 +262,35 @@ BOOL WINAPI GetBinaryTypeA( LPCSTR lpApplicationName, LPDWORD lpBinaryType )
+     return GetBinaryTypeW(NtCurrentTeb()->StaticUnicodeString.Buffer, lpBinaryType);
+ }
+ 
++#ifdef __x86_64__
++/* Opt-in: HB_INT3_KI_DISPATCHERS=1, set by a game's recipe. Read with
++ * RtlQueryEnvironmentVariable_U so GetProcAddress leaves the last error alone. */
++static BOOL needs_int3_hack(void)
++{
++    static volatile char cache = -1;
++    BOOL ret = cache;
++    if (ret == -1)
++    {
++        UNICODE_STRING name = RTL_CONSTANT_STRING( L"HB_INT3_KI_DISPATCHERS" );
++        WCHAR buffer[2];
++        UNICODE_STRING value = { 0, sizeof(buffer), buffer };
++
++        ret = !RtlQueryEnvironmentVariable_U( NULL, &name, &value ) &&
++              value.Length == sizeof(WCHAR) && buffer[0] == '1';
++        cache = ret;
++    }
++    return ret;
++}
++
++static void __attribute__((naked)) int3_stub( void )
++{
++    asm("int3\t\n"
++        "int3\t\n"
++        "int3\t\n"
++        "int3\t\n");
++}
++#endif
++
+ /***********************************************************************
+  *           GetProcAddress   		(KERNEL32.@)
+  *
+@@ -285,6 +314,14 @@ FARPROC get_proc_address( HMODULE hModule, LPCSTR function )
+     {
+         ANSI_STRING     str;
+ 
++#ifdef __x86_64__
++        if (needs_int3_hack() && (strcmp( function, "KiUserApcDispatcher" ) == 0 || strcmp( function, "KiUserCallbackDispatcher" ) == 0))
++        {
++            FIXME( "HACK: returning int3 stub instead of %s\n", function );
++            return (FARPROC)&int3_stub;
++        }
++#endif
++
+         RtlInitAnsiString( &str, function );
+         if (!set_ntstatus( LdrGetProcedureAddress( hModule, &str, 0, (void**)&fp ))) return NULL;
+     }
