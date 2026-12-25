@@ -6,7 +6,7 @@ ACE's newer ACE-CORE driver imports more of the kernel and registers callbacks. 
   PsGetProcessExitStatus, MDL functions with section views kept mapped, Inbv and remaining stubs,
   ObRegisterCallbacks, IoThreadToProcess, process/thread/load-image notify routines, and
   PsGetContextThread as a thunk;
-- wineserver: token and directory kernel objects, cross-process handle and load-image
+- wineserver: directory kernel objects (token objects come with 0049), cross-process handle and load-image
   notifications to the driver host, and a driver host's own handle opens not reported back to it
   (protocol 1809 -> 1812: new ob_register_callbacks / ob_unregister_callbacks requests, appended
   so earlier request numbers stay; union irp_params stays 32 bytes);
@@ -24,11 +24,12 @@ From: dw-proton and Endfield_FineWine contributors (Mary, Nello De Gregoris, shx
 bluechxin for programs/lsass, Alexandre Julliard's upstream backport, FineWine), via
 stoicswe/Endfield_FineWine at f8f7f23b (patches/x64)/stage2-dwproton/ace-core 0001-0020.
 Changed here: lsass.exe is started from ntoskrnl before a non-builtin driver's DriverInit instead
-of from wineboot in every prefix, and signals readiness through an event.
+of from wineboot in every prefix, and signals readiness through an event. The token object
+list, PsReferencePrimaryToken and the MmGetPhysicalMemoryRanges fix are in 0049 now.
 Upstream: not in WineHQ; dw-proton and FineWine carry them.
 Verified: Arknights: Endfield on 2026-12-12 with the earlier form of PR #64 (M5 Pro, macOS 27.2,
 Highball 0.10.31, DXMT, msync); it played online. This form on 2026-12-25, same Mac, over r37
-with 0048 to 0054 and HB_INT3_KI_DISPATCHERS=1: Endfield.exe started directly reached its SDK in
+with 0048 to 0054 as they stood that day and HB_INT3_KI_DISPATCHERS=1: Endfield.exe started directly reached its SDK in
 14 to 15 s over two runs (22 s on the earlier form) and stopped there with error 10100, as it does
 without GRYPHLINK's sign-in. Not yet played online in this form.
 lsass.exe was not running after the prefix booted, and was running once ACE's driver had loaded.
@@ -102,7 +103,7 @@ index 03f4815..ddb856a 100644
          (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
           record->ExceptionInformation[0] == EXCEPTION_READ_FAULT))
 diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
-index a6d728d..51bab88 100644
+index 7cb3801..1ebc274 100644
 --- a/dlls/ntoskrnl.exe/ntoskrnl.c
 +++ b/dlls/ntoskrnl.exe/ntoskrnl.c
 @@ -73,6 +73,45 @@ static void *ldr_notify_cookie;
@@ -600,16 +601,16 @@ index a6d728d..51bab88 100644
  static void *create_process_object( HANDLE handle )
  {
      char *p;
-@@ -2495,6 +2877,8 @@ static void *create_process_object( HANDLE handle )
-     ObReferenceObjectByHandle( token, 0, SeTokenObjectType, KernelMode, &process->token, NULL );
-     NtClose(token);
+@@ -2489,6 +2871,8 @@ static void *create_process_object( HANDLE handle )
+     }
+     else WARN( "no image name for %p, status %#lx\n", handle, status );
  
 +    call_process_notify_routines( process );
 +
      return process;
  }
  
-@@ -2564,6 +2948,15 @@ HANDLE WINAPI PsGetProcessId(PEPROCESS process)
+@@ -2539,6 +2923,15 @@ HANDLE WINAPI PsGetProcessId(PEPROCESS process)
      return (HANDLE)process->info.UniqueProcessId;
  }
  
@@ -625,7 +626,7 @@ index a6d728d..51bab88 100644
  /*********************************************************************
   *           PsGetProcessInheritedFromUniqueProcessId  (NTOSKRNL.@)
   */
-@@ -2583,6 +2976,40 @@ ULONG WINAPI PsGetProcessSessionId( PEPROCESS process )
+@@ -2558,6 +2951,40 @@ ULONG WINAPI PsGetProcessSessionId( PEPROCESS process )
      return process->session_id;
  }
  
@@ -666,7 +667,7 @@ index a6d728d..51bab88 100644
  /*********************************************************************
   *           PsGetProcessCreateTimeQuadPart    (NTOSKRNL.@)
   */
-@@ -2601,14 +3028,46 @@ const char *WINAPI PsGetProcessImageFileName( PEPROCESS process )
+@@ -2576,6 +3003,15 @@ const char *WINAPI PsGetProcessImageFileName( PEPROCESS process )
      return process->imageName;
  }
  
@@ -682,41 +683,7 @@ index a6d728d..51bab88 100644
  /*********************************************************************
   *           PsReferencePrimaryToken    (NTOSKRNL.@)
   */
- PACCESS_TOKEN WINAPI PsReferencePrimaryToken( PEPROCESS process )
- {
--    TRACE("%p -> %p\n", process, process->token);
--    ObReferenceObject(process->token);
--    return process->token;
-+    NTSTATUS status;
-+    HANDLE h, token;
-+    PACCESS_TOKEN ret = NULL;
-+
-+    TRACE("%p\n", process);
-+
-+    if ((status = ObOpenObjectByPointer(process, 0, NULL, PROCESS_ALL_ACCESS, NULL, KernelMode, &h)))
-+    {
-+        WARN("Error opening process object, status %#lx.\n", status);
-+        return NULL;
-+    }
-+
-+    if ((status = NtOpenProcessToken(h, TOKEN_ALL_ACCESS, &token)))
-+    {
-+        NtClose(h);
-+        return NULL;
-+    }
-+
-+    if ((status = ObReferenceObjectByHandle(token, TOKEN_ALL_ACCESS, SeTokenObjectType,
-+                                            KernelMode, &ret, NULL)))
-+        ret = NULL;
-+
-+    NtClose(token);
-+    NtClose(h);
-+
-+    return ret;
- }
- 
- static void *create_thread_object( HANDLE handle )
-@@ -2633,6 +3092,7 @@ static void *create_thread_object( HANDLE handle )
+@@ -2628,6 +3064,7 @@ static void *create_thread_object( HANDLE handle )
          }
      }
  
@@ -724,7 +691,7 @@ index a6d728d..51bab88 100644
  
      return thread;
  }
-@@ -2714,6 +3174,14 @@ PEPROCESS WINAPI PsGetThreadProcess(PETHREAD thread)
+@@ -2709,6 +3146,14 @@ PEPROCESS WINAPI PsGetThreadProcess(PETHREAD thread)
      return thread->kthread.process;
  }
  
@@ -739,7 +706,7 @@ index a6d728d..51bab88 100644
  /*********************************************************************
   *           PsGetThreadProcessId    (NTOSKRNL.@)
   */
-@@ -2723,22 +3191,48 @@ HANDLE WINAPI PsGetThreadProcessId( PETHREAD thread )
+@@ -2718,22 +3163,48 @@ HANDLE WINAPI PsGetThreadProcessId( PETHREAD thread )
      return thread->kthread.id.UniqueProcess;
  }
  
@@ -754,12 +721,12 @@ index a6d728d..51bab88 100644
 +    HANDLE h;
 +
 +    TRACE("%p %p %u\n", thread, context, mode);
++
++    if (mode == KernelMode)
++        return STATUS_UNSUCCESSFUL;
  
 -    if (!(handle = OpenThread(THREAD_ALL_ACCESS, FALSE, HandleToUlong(id))))
 -        return STATUS_NOT_FOUND;
-+    if (mode == KernelMode)
-+        return STATUS_UNSUCCESSFUL;
-+
 +    if ((status = ObOpenObjectByPointer(thread, 0, NULL, THREAD_ALL_ACCESS, NULL, KernelMode, &h)))
 +    {
 +        WARN("Error opening thread object, status %#lx.\n", status);
@@ -797,7 +764,7 @@ index a6d728d..51bab88 100644
  /***********************************************************************
   *           KeInsertQueue   (NTOSKRNL.EXE.@)
   */
-@@ -2845,6 +3339,19 @@ ULONG WINAPI KeQueryTimeIncrement(void)
+@@ -2840,6 +3311,19 @@ ULONG WINAPI KeQueryTimeIncrement(void)
      return 10000;
  }
  
@@ -817,7 +784,7 @@ index a6d728d..51bab88 100644
  
  /***********************************************************************
   *           KeSetPriorityThread   (NTOSKRNL.EXE.@)
-@@ -2913,6 +3420,37 @@ void WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity)
+@@ -2908,6 +3392,37 @@ void WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity)
      thread->user_affinity = affinity;
  }
  
@@ -855,7 +822,7 @@ index a6d728d..51bab88 100644
  /***********************************************************************
   *           KeRegisterBugCheckCallback   (NTOSKRNL.EXE.@)
   */
-@@ -3026,7 +3564,10 @@ PMDL WINAPI MmAllocatePagesForMdl(PHYSICAL_ADDRESS lowaddress, PHYSICAL_ADDRESS
+@@ -3031,7 +3546,10 @@ PMDL WINAPI MmAllocatePagesForMdl(PHYSICAL_ADDRESS lowaddress, PHYSICAL_ADDRESS
   */
  void WINAPI MmBuildMdlForNonPagedPool(MDL *mdl)
  {
@@ -867,43 +834,7 @@ index a6d728d..51bab88 100644
  }
  
  /***********************************************************************
-@@ -3082,20 +3623,27 @@ PHYSICAL_ADDRESS WINAPI MmGetPhysicalAddress(void *virtual_address)
- 
- PHYSICAL_MEMORY_RANGE *WINAPI MmGetPhysicalMemoryRanges(void)
- {
--    static volatile LONG once;
--    static PHYSICAL_MEMORY_RANGE range;
-     SYSTEM_BASIC_INFORMATION info;
-+    PHYSICAL_MEMORY_RANGE *ranges;
-+    NTSTATUS status;
- 
--    TRACE("\n");
-+    TRACE( "()\n" );
- 
--    if (!InterlockedCompareExchange(&once, 1, 0))
-+    if ((status = NtQuerySystemInformation( SystemBasicInformation, &info, sizeof(info), NULL )))
-     {
--        NtQuerySystemInformation(SystemBasicInformation, &info, sizeof(info), NULL);
--        range.BaseAddress.QuadPart = info.MmLowestPhysicalPage;
--        range.NumberOfBytes.QuadPart = info.MmNumberOfPhysicalPages * info.PageSize;
-+        WARN( "failed to query system information, status %#lx\n", status );
-+        return NULL;
-     }
- 
--    return &range;
-+    if (!(ranges = ExAllocatePool( NonPagedPool, 2 * sizeof(*ranges) )))
-+        return NULL;
-+
-+    /* FIXME: Windows returns actual hardware ranges, we report the correct size but in one range */
-+    ranges[0].BaseAddress.QuadPart = (ULONGLONG)info.MmLowestPhysicalPage * info.PageSize;
-+    ranges[0].NumberOfBytes.QuadPart = (ULONGLONG)info.MmNumberOfPhysicalPages * info.PageSize;
-+    memset( &ranges[1], 0, sizeof(ranges[1]) );
-+
-+    return ranges;
- }
- 
- /***********************************************************************
-@@ -3133,8 +3681,11 @@ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
+@@ -3143,8 +3661,11 @@ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
  {
      TRACE( "%p %u\n", mdl, mode );
  
@@ -915,7 +846,7 @@ index a6d728d..51bab88 100644
      return mdl->MappedSystemVa;
  }
  
-@@ -3144,9 +3695,12 @@ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
+@@ -3154,9 +3675,12 @@ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
  PVOID WINAPI  MmMapLockedPagesSpecifyCache(PMDLX MemoryDescriptorList, KPROCESSOR_MODE AccessMode, MEMORY_CACHING_TYPE CacheType,
                                             PVOID BaseAddress, ULONG BugCheckOnFailure, MM_PAGE_PRIORITY Priority)
  {
@@ -930,7 +861,7 @@ index a6d728d..51bab88 100644
  }
  
  /***********************************************************************
-@@ -3154,7 +3708,10 @@ PVOID WINAPI  MmMapLockedPagesSpecifyCache(PMDLX MemoryDescriptorList, KPROCESSO
+@@ -3164,7 +3688,10 @@ PVOID WINAPI  MmMapLockedPagesSpecifyCache(PMDLX MemoryDescriptorList, KPROCESSO
   */
  void WINAPI MmUnmapLockedPages( void *base, MDL *mdl )
  {
@@ -942,7 +873,7 @@ index a6d728d..51bab88 100644
  }
  
  /***********************************************************************
-@@ -3180,7 +3737,9 @@ PVOID WINAPI MmPageEntireDriver(PVOID AddrInSection)
+@@ -3190,7 +3717,9 @@ PVOID WINAPI MmPageEntireDriver(PVOID AddrInSection)
   */
  void WINAPI MmProbeAndLockPages(PMDLX MemoryDescriptorList, KPROCESSOR_MODE AccessMode, LOCK_OPERATION Operation)
  {
@@ -953,7 +884,7 @@ index a6d728d..51bab88 100644
  }
  
  
-@@ -3198,7 +3757,9 @@ void WINAPI MmResetDriverPaging(PVOID AddrInSection)
+@@ -3208,7 +3737,9 @@ void WINAPI MmResetDriverPaging(PVOID AddrInSection)
   */
  void WINAPI  MmUnlockPages(PMDLX MemoryDescriptorList)
  {
@@ -964,7 +895,7 @@ index a6d728d..51bab88 100644
  }
  
  
-@@ -3325,11 +3886,50 @@ void FASTCALL ObfDereferenceObject( void *obj )
+@@ -3335,11 +3866,50 @@ void FASTCALL ObfDereferenceObject( void *obj )
   */
  NTSTATUS WINAPI ObRegisterCallbacks(POB_CALLBACK_REGISTRATION callback, void **handle)
  {
@@ -972,17 +903,17 @@ index a6d728d..51bab88 100644
 +    OB_OPERATION_REGISTRATION *op;
 +    ULONG_PTR group;
 +    unsigned int i;
- 
--    if(handle)
--        *handle = UlongToHandle(0xdeadbeaf);
++
 +    TRACE( "callback %p, handle %p.\n", callback, handle );
- 
++
 +    if (!callback || !handle) return STATUS_INVALID_PARAMETER;
 +    if (callback->Version != OB_FLT_REGISTRATION_VERSION)
 +        FIXME( "unexpected version %#x\n", callback->Version );
 +
 +    EnterCriticalSection( &ob_callback_cs );
-+
+ 
+-    if(handle)
+-        *handle = UlongToHandle(0xdeadbeaf);
 +    if (ob_op_registration_count + callback->OperationRegistrationCount > ARRAY_SIZE(ob_op_registrations))
 +    {
 +        LeaveCriticalSection( &ob_callback_cs );
@@ -1005,7 +936,7 @@ index a6d728d..51bab88 100644
 +    }
 +
 +    LeaveCriticalSection( &ob_callback_cs );
-+
+ 
 +    /* ask the server to forward handle operations from other processes */
 +    SERVER_START_REQ( ob_register_callbacks )
 +    {
@@ -1018,7 +949,7 @@ index a6d728d..51bab88 100644
      return STATUS_SUCCESS;
  }
  
-@@ -3338,7 +3938,29 @@ NTSTATUS WINAPI ObRegisterCallbacks(POB_CALLBACK_REGISTRATION callback, void **h
+@@ -3348,7 +3918,29 @@ NTSTATUS WINAPI ObRegisterCallbacks(POB_CALLBACK_REGISTRATION callback, void **h
   */
  void WINAPI ObUnRegisterCallbacks(void *handle)
  {
@@ -1049,7 +980,7 @@ index a6d728d..51bab88 100644
  }
  
  /***********************************************************************
-@@ -3400,6 +4022,14 @@ HANDLE WINAPI PsGetCurrentThreadId(void)
+@@ -3410,6 +4002,14 @@ HANDLE WINAPI PsGetCurrentThreadId(void)
      return KeGetCurrentThread()->id.UniqueThread;
  }
  
@@ -1064,7 +995,7 @@ index a6d728d..51bab88 100644
  
  /***********************************************************************
   *           PsIsSystemThread   (NTOSKRNL.EXE.@)
-@@ -3462,7 +4092,25 @@ void WINAPI PsRevertToSelf(void)
+@@ -3472,7 +4072,25 @@ void WINAPI PsRevertToSelf(void)
   */
  NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE callback, BOOLEAN remove )
  {
@@ -1091,7 +1022,7 @@ index a6d728d..51bab88 100644
      return STATUS_SUCCESS;
  }
  
-@@ -3472,7 +4120,25 @@ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE
+@@ -3482,7 +4100,25 @@ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE
   */
  NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback, BOOLEAN remove )
  {
@@ -1118,7 +1049,7 @@ index a6d728d..51bab88 100644
      return STATUS_SUCCESS;
  }
  
-@@ -3482,7 +4148,12 @@ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTIN
+@@ -3492,7 +4128,12 @@ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTIN
   */
  NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine )
  {
@@ -1132,7 +1063,7 @@ index a6d728d..51bab88 100644
      return STATUS_SUCCESS;
  }
  
-@@ -3492,8 +4163,17 @@ NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE No
+@@ -3502,8 +4143,17 @@ NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE No
   */
  NTSTATUS WINAPI PsRemoveCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine )
  {
@@ -1152,7 +1083,7 @@ index a6d728d..51bab88 100644
  }
  
  
-@@ -3674,6 +4354,24 @@ ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
+@@ -3684,6 +4334,24 @@ ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
      return cur_number;
  }
  
@@ -1177,7 +1108,7 @@ index a6d728d..51bab88 100644
  /***********************************************************************
   *          KeQueryGroupAffinity   (NTOSKRNL.EXE.@)
   */
-@@ -3745,6 +4443,14 @@ NTSTATUS WINAPI PsSetLoadImageNotifyRoutineEx(PLOAD_IMAGE_NOTIFY_ROUTINE routine
+@@ -3755,6 +4423,14 @@ NTSTATUS WINAPI PsSetLoadImageNotifyRoutineEx(PLOAD_IMAGE_NOTIFY_ROUTINE routine
  
      load_image_notify_routines[load_image_notify_routine_count++] = routine;
  
@@ -1192,7 +1123,7 @@ index a6d728d..51bab88 100644
      return STATUS_SUCCESS;
  }
  
-@@ -4010,6 +4716,51 @@ error:
+@@ -4020,6 +4696,51 @@ error:
      return STATUS_UNSUCCESSFUL;
  }
  
@@ -1244,7 +1175,7 @@ index a6d728d..51bab88 100644
  /* find the LDR_DATA_TABLE_ENTRY corresponding to the driver module */
  static LDR_DATA_TABLE_ENTRY *find_ldr_module( HMODULE module )
  {
-@@ -4098,6 +4849,8 @@ static void WINAPI ldr_notify_callback(ULONG reason, LDR_DLL_NOTIFICATION_DATA *
+@@ -4108,6 +4829,8 @@ static void WINAPI ldr_notify_callback(ULONG reason, LDR_DLL_NOTIFICATION_DATA *
              return;
          }
      }
@@ -1253,7 +1184,7 @@ index a6d728d..51bab88 100644
  }
  
  static WCHAR *get_windir_path( const WCHAR *path )
-@@ -4211,6 +4964,51 @@ static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyn
+@@ -4221,6 +4944,51 @@ static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyn
      return module;
  }
  
@@ -1305,7 +1236,7 @@ index a6d728d..51bab88 100644
  /* call the driver init entry point */
  static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING *keyname )
  {
-@@ -4236,10 +5034,16 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+@@ -4246,10 +5014,16 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
      if (!nt->OptionalHeader.AddressOfEntryPoint) return STATUS_SUCCESS;
      driver_object->DriverInit = (PDRIVER_INITIALIZE)((char *)module + nt->OptionalHeader.AddressOfEntryPoint);
  
@@ -1322,7 +1253,7 @@ index a6d728d..51bab88 100644
  
      TRACE_(relay)( "\1Ret  driver init %p (obj=%p,str=%s) retval=%08lx\n",
                     driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer), status );
-@@ -4464,6 +5268,16 @@ BOOLEAN WINAPI SePrivilegeCheck(PRIVILEGE_SET *privileges, SECURITY_SUBJECT_CONT
+@@ -4474,6 +5248,16 @@ BOOLEAN WINAPI SePrivilegeCheck(PRIVILEGE_SET *privileges, SECURITY_SUBJECT_CONT
      return TRUE;
  }
  
@@ -1339,7 +1270,7 @@ index a6d728d..51bab88 100644
  /*********************************************************************
   *           SeLocateProcessImageName    (NTOSKRNL.@)
   */
-@@ -4471,40 +5285,43 @@ NTSTATUS WINAPI SeLocateProcessImageName(PEPROCESS process, UNICODE_STRING **ima
+@@ -4481,40 +5265,43 @@ NTSTATUS WINAPI SeLocateProcessImageName(PEPROCESS process, UNICODE_STRING **ima
  {
      ULONG len;
      NTSTATUS status;
@@ -1400,7 +1331,7 @@ index a6d728d..51bab88 100644
      return STATUS_SUCCESS;
  }
  
-@@ -4534,6 +5351,18 @@ PVOID WINAPI PsGetProcessWow64Process(PEPROCESS process)
+@@ -4544,6 +5331,18 @@ PVOID WINAPI PsGetProcessWow64Process(PEPROCESS process)
      return NULL;
  }
  
@@ -1419,7 +1350,7 @@ index a6d728d..51bab88 100644
  /*********************************************************************
   *           MmCopyVirtualMemory    (NTOSKRNL.@)
   */
-@@ -4835,6 +5664,13 @@ void WINAPI KeUnstackDetachProcess(KAPC_STATE *apc_state)
+@@ -4851,6 +5650,13 @@ void WINAPI KeUnstackDetachProcess(KAPC_STATE *apc_state)
      FIXME("apc_state %p stub.\n", apc_state);
  }
  
@@ -1433,7 +1364,7 @@ index a6d728d..51bab88 100644
  NTSTATUS WINAPI KeCapturePersistentThreadState(CONTEXT *context, PKTHREAD thread, ULONG code,
                                                 ULONG param1, ULONG param2, ULONG param3, ULONG param4, void *addr)
  {
-@@ -4873,6 +5709,12 @@ void WINAPI KeLowerIrql(KIRQL new)
+@@ -4889,6 +5695,12 @@ void WINAPI KeLowerIrql(KIRQL new)
      FIXME("new %u: stub.\n", new);
  }
  
@@ -1446,7 +1377,7 @@ index a6d728d..51bab88 100644
  #endif
  
  typedef void (WINAPI *PETW_CLASSIC_CALLBACK)(
-@@ -4894,6 +5736,107 @@ NTSTATUS WINAPI EtwUnregister(REGHANDLE handle)
+@@ -4910,6 +5722,107 @@ NTSTATUS WINAPI EtwUnregister(REGHANDLE handle)
      return STATUS_SUCCESS;
  }
  
@@ -1555,7 +1486,7 @@ index a6d728d..51bab88 100644
   *           DllMain
   */
 diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
-index 955750b..1d2243e 100644
+index 629bb8f..ebbd5e6 100644
 --- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
 +++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
 @@ -52,16 +52,17 @@
@@ -1760,10 +1691,10 @@ index 955750b..1d2243e 100644
  @ stdcall ZwWaitForSingleObject(long long ptr) NtWaitForSingleObject
  @ stdcall ZwWriteFile(long long ptr ptr ptr ptr long ptr ptr) NtWriteFile
 diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
-index 57ce799..a23c04b 100644
+index 4cfbd73..f72fc0a 100644
 --- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
 +++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
-@@ -105,6 +105,7 @@ struct wine_driver
+@@ -104,6 +104,7 @@ struct wine_driver
  {
      DRIVER_OBJECT driver_obj;
      DRIVER_EXTENSION driver_extension;
@@ -2582,56 +2513,6 @@ index af1f585..bf9de06 100644
          release_object( thread );
      }
  }
-diff --git a/server/token.c b/server/token.c
-index 5ce7298..4372763 100644
---- a/server/token.c
-+++ b/server/token.c
-@@ -115,6 +115,7 @@ struct token
-     struct acl    *default_dacl;    /* the default DACL to assign to objects created by this user */
-     int            impersonation_level; /* impersonation level this token is capable of if non-primary token */
-     int            elevation;       /* elevation type */
-+    struct list    kernel_object;   /* list of kernel object pointers */
- };
- 
- struct privilege
-@@ -136,6 +137,7 @@ static void token_dump( struct object *obj, int verbose );
- static void token_destroy( struct object *obj );
- static int token_set_sd( struct object *obj, const struct security_descriptor *sd,
-                          unsigned int set_info );
-+static struct list *token_get_kernel_obj_list( struct object *obj );
- 
- static const struct object_ops token_ops =
- {
-@@ -157,7 +159,7 @@ static const struct object_ops token_ops =
-     no_link_name,              /* link_name */
-     NULL,                      /* unlink_name */
-     no_open_file,              /* open_file */
--    no_kernel_obj_list,        /* get_kernel_obj_list */
-+    token_get_kernel_obj_list, /* get_kernel_obj_list */
-     no_close_handle,           /* close_handle */
-     token_destroy              /* destroy */
- };
-@@ -176,6 +178,12 @@ static int token_set_sd( struct object *obj, const struct security_descriptor *s
-     return default_set_sd( obj, sd, set_info & ~LABEL_SECURITY_INFORMATION );
- }
- 
-+static struct list *token_get_kernel_obj_list( struct object *obj )
-+{
-+    struct token *token = (struct token *)obj;
-+    return &token->kernel_object;
-+}
-+
- void security_set_thread_token( struct thread *thread, obj_handle_t handle )
- {
-     if (!handle)
-@@ -484,6 +492,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
-             allocate_luid( &token->modified_id );
-         list_init( &token->privileges );
-         list_init( &token->groups );
-+        list_init( &token->kernel_object );
-         token->primary = primary;
-         token->session_id = session_id;
-         /* primary tokens don't have impersonation levels */
 diff --git a/server/trace.c b/server/trace.c
 index 8f0f622..563966f 100644
 --- a/server/trace.c
