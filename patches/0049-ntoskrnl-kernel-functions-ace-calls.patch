@@ -7,29 +7,38 @@ This adds the functions it calls: KeAcquire/ReleaseGuardedMutex, PsGetProcessSes
 PsGetProcessCreateTimeQuadPart, PsGetThreadProcess, the bug-check callback stubs,
 MmGetVirtualForPhysical, PsGetProcessImageFileName, SeLocateProcessImageName,
 PsReferencePrimaryToken, PsGetContextThread, KeCapturePersistentThreadState and
-MmGetPhysicalMemoryRanges.
+MmGetPhysicalMemoryRanges, with a constructor for token objects and a kernel object list
+for tokens in wineserver.
 
 From: Etaash Mathamsetty (dw-proton "em-backports", 17 patches), as ported to CrossOver 26.3
-by Endfield_FineWine (stoicswe/Endfield_FineWine at f8f7f23b (patches/x64)/stage2-dwproton/em-backports). Applied unchanged.
+by Endfield_FineWine (stoicswe/Endfield_FineWine at f8f7f23b (patches/x64)/stage2-dwproton/em-backports).
+Changed here, after review on PR #74. create_process_object checks both image name queries
+and keeps an empty name when they fail, with no early return once the server maps the object.
+The process object no longer holds a token. PsReferencePrimaryToken opens the process's token
+on each call, and tokens get a constructor and a kernel object list in wineserver, so one
+token maps to one object and the lookup logs no fixme lines. MmGetPhysicalMemoryRanges returns
+a pool array in bytes that ends with a zero entry, for the caller to free with ExFreePool.
+KeDeregisterBugCheckCallback is exported, as a stub that matches KeRegisterBugCheckCallback.
 Upstream: dw-proton carries them; the dw-proton commit calls them imports from upstream Wine.
 Verified: Arknights: Endfield on 2026-12-12 with PR #64's whole series (M5 Pro, macOS 27.2,
 Highball 0.10.31, DXMT, msync); Anti-Cheat Expert's driver loaded and the game played online.
-Not yet built in a full engine build or run through x64 fidelity. Split out of PR #64.
+The changes above were not part of that run. Not yet built in a full engine build or run
+through x64 fidelity. Split out of PR #64.
 
 diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
-index b3f4575..a6d728d 100644
+index b3f4575..7cb3801 100644
 --- a/dlls/ntoskrnl.exe/ntoskrnl.c
 +++ b/dlls/ntoskrnl.exe/ntoskrnl.c
-@@ -2453,23 +2453,76 @@ NTSTATUS WINAPI FsRtlRegisterUncProvider(PHANDLE MupHandle, PUNICODE_STRING Redi
+@@ -2453,14 +2453,42 @@ NTSTATUS WINAPI FsRtlRegisterUncProvider(PHANDLE MupHandle, PUNICODE_STRING Redi
  
  static void *create_process_object( HANDLE handle )
  {
 +    char *p;
-+    ULONG len;
-+    HANDLE token;
++    ULONG len = 0;
      PEPROCESS process;
 +    ANSI_STRING fullImageNameA;
 +    UNICODE_STRING *fullImageNameW = NULL;
++    NTSTATUS status;
  
      if (!(process = alloc_kernel_object( PsProcessType, handle, sizeof(*process), 0 ))) return NULL;
  
@@ -38,67 +47,32 @@ index b3f4575..a6d728d 100644
      NtQueryInformationProcess( handle, ProcessBasicInformation, &process->info, sizeof(process->info), NULL );
 +    NtQueryInformationProcess( handle, ProcessSessionInformation, &process->session_id, sizeof(process->session_id), NULL );
 +    NtQueryInformationProcess( handle, ProcessTimes, &process->times, sizeof(process->times), NULL );
-+
-+    /* get full image name */
-+    NtQueryInformationProcess( handle, ProcessImageFileNameWin32, fullImageNameW, 0, &len );
-+    fullImageNameW = malloc(len + sizeof(WCHAR));
-+    if (!fullImageNameW) return NULL;
-+    fullImageNameW->MaximumLength = len + sizeof(WCHAR);
-+    NtQueryInformationProcess( handle, ProcessImageFileNameWin32, fullImageNameW, len, &len );
-+    RtlUnicodeStringToAnsiString(&fullImageNameA, fullImageNameW, TRUE);
-+    if (!fullImageNameA.Buffer) return NULL;
-+    /* generate short name */
-+    for (p = fullImageNameA.Buffer + fullImageNameA.Length - 1; p >= fullImageNameA.Buffer; p--)
-+    {
-+        if (*p == '\\')
-+        {
-+            ++p;
-+            break;
-+        }
-+    }
-+    memcpy(process->imageName, p, min(fullImageNameA.Buffer + fullImageNameA.Length - p, sizeof(process->imageName)));
-+    RtlFreeAnsiString(&fullImageNameA);
-+    free(fullImageNameW);
-+
      IsWow64Process( handle, &process->wow64 );
 +
-+    NtOpenProcessToken( handle, TOKEN_ALL_ACCESS, &token );
-+    ObReferenceObjectByHandle( token, 0, SeTokenObjectType, KernelMode, &process->token, NULL );
-+    NtClose(token);
++    /* Short image name. The server already maps this object, so a failed query
++     * leaves the name empty rather than failing the lookup. */
++    status = NtQueryInformationProcess( handle, ProcessImageFileNameWin32, NULL, 0, &len );
++    if (status == STATUS_INFO_LENGTH_MISMATCH && len >= sizeof(*fullImageNameW)
++        && (fullImageNameW = malloc( len )))
++    {
++        status = NtQueryInformationProcess( handle, ProcessImageFileNameWin32, fullImageNameW, len, NULL );
++        if (!status && !RtlUnicodeStringToAnsiString( &fullImageNameA, fullImageNameW, TRUE ))
++        {
++            for (p = fullImageNameA.Buffer + fullImageNameA.Length; p > fullImageNameA.Buffer; p--)
++                if (p[-1] == '\\') break;
++            memcpy( process->imageName, p, min( fullImageNameA.Buffer + fullImageNameA.Length - p,
++                                                sizeof(process->imageName) - 1 ) );
++            RtlFreeAnsiString( &fullImageNameA );
++        }
++        else WARN( "no image name for %p, status %#lx\n", handle, status );
++        free( fullImageNameW );
++    }
++    else WARN( "no image name for %p, status %#lx\n", handle, status );
 +
      return process;
  }
  
-+void release_process_object(void *obj)
-+{
-+    PEPROCESS process = obj;
-+
-+    if (process->token)
-+        ObDereferenceObject(process->token);
-+
-+    process->token = NULL;
-+
-+    SERVER_START_REQ( release_kernel_object )
-+    {
-+        req->manager  = wine_server_obj_handle( get_device_manager() );
-+        req->user_ptr = wine_server_client_ptr( obj );
-+        if (wine_server_call( req )) FIXME( "failed to release %p\n", obj );
-+    }
-+    SERVER_END_REQ;
-+}
-+
- static const WCHAR process_type_name[] = {'P','r','o','c','e','s','s',0};
- 
- static struct _OBJECT_TYPE process_type =
- {
-     process_type_name,
--    create_process_object
-+    create_process_object,
-+    release_process_object
- };
- 
- POBJECT_TYPE PsProcessType = &process_type;
-@@ -2521,6 +2574,43 @@ HANDLE WINAPI PsGetProcessInheritedFromUniqueProcessId( PEPROCESS process )
+@@ -2521,6 +2549,63 @@ HANDLE WINAPI PsGetProcessInheritedFromUniqueProcessId( PEPROCESS process )
      return id;
  }
  
@@ -134,15 +108,35 @@ index b3f4575..a6d728d 100644
 + */
 +PACCESS_TOKEN WINAPI PsReferencePrimaryToken( PEPROCESS process )
 +{
-+    TRACE("%p -> %p\n", process, process->token);
-+    ObReferenceObject(process->token);
-+    return process->token;
++    PACCESS_TOKEN ret = NULL;
++    HANDLE handle, token;
++    NTSTATUS status;
++
++    /* Opened on each call, so a process object served again from the
++     * server's mapping still gets its token. */
++    if ((status = ObOpenObjectByPointer( process, OBJ_KERNEL_HANDLE, NULL, PROCESS_QUERY_LIMITED_INFORMATION,
++                                         PsProcessType, KernelMode, &handle )))
++    {
++        WARN( "can't open process %p, status %#lx\n", process, status );
++        return NULL;
++    }
++    if (!(status = NtOpenProcessToken( handle, TOKEN_QUERY, &token )))
++    {
++        if ((status = ObReferenceObjectByHandle( token, 0, SeTokenObjectType, KernelMode, &ret, NULL )))
++            ret = NULL;
++        NtClose( token );
++    }
++    NtClose( handle );
++    if (status) WARN( "no token for %p, status %#lx\n", process, status );
++
++    TRACE( "%p -> %p\n", process, ret );
++    return ret;
 +}
 +
  static void *create_thread_object( HANDLE handle )
  {
      THREAD_BASIC_INFORMATION info;
-@@ -2615,6 +2705,15 @@ HANDLE WINAPI PsGetThreadId(PETHREAD thread)
+@@ -2615,6 +2700,15 @@ HANDLE WINAPI PsGetThreadId(PETHREAD thread)
      return thread->kthread.id.UniqueThread;
  }
  
@@ -158,7 +152,7 @@ index b3f4575..a6d728d 100644
  /*********************************************************************
   *           PsGetThreadProcessId    (NTOSKRNL.@)
   */
-@@ -2624,6 +2723,22 @@ HANDLE WINAPI PsGetThreadProcessId( PETHREAD thread )
+@@ -2624,6 +2718,22 @@ HANDLE WINAPI PsGetThreadProcessId( PETHREAD thread )
      return thread->kthread.id.UniqueProcess;
  }
  
@@ -181,7 +175,7 @@ index b3f4575..a6d728d 100644
  /***********************************************************************
   *           KeInsertQueue   (NTOSKRNL.EXE.@)
   */
-@@ -2798,6 +2913,37 @@ void WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity)
+@@ -2798,6 +2908,47 @@ void WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity)
      thread->user_affinity = affinity;
  }
  
@@ -192,6 +186,16 @@ index b3f4575..a6d728d 100644
 +                                       void *buffer, ULONG length, char *component)
 +{
 +    FIXME("%p %p %p %lu %s stub!\n", record, routine, buffer, length, debugstr_a(component));
++
++    return TRUE;
++}
++
++/***********************************************************************
++ *           KeDeregisterBugCheckCallback   (NTOSKRNL.EXE.@)
++ */
++BOOL WINAPI KeDeregisterBugCheckCallback(void *record)
++{
++    FIXME("%p stub!\n", record);
 +
 +    return TRUE;
 +}
@@ -219,26 +223,31 @@ index b3f4575..a6d728d 100644
  /***********************************************************************
   *           IoRegisterFileSystem   (NTOSKRNL.EXE.@)
   */
-@@ -2934,6 +3080,34 @@ PHYSICAL_ADDRESS WINAPI MmGetPhysicalAddress(void *virtual_address)
+@@ -2934,6 +3085,39 @@ PHYSICAL_ADDRESS WINAPI MmGetPhysicalAddress(void *virtual_address)
      return ret;
  }
  
++/***********************************************************************
++ *           MmGetPhysicalMemoryRanges   (NTOSKRNL.EXE.@)
++ *
++ * One range for all of memory, then a zero entry. The caller frees the array
++ * with ExFreePool.
++ */
 +PHYSICAL_MEMORY_RANGE *WINAPI MmGetPhysicalMemoryRanges(void)
 +{
-+    static volatile LONG once;
-+    static PHYSICAL_MEMORY_RANGE range;
 +    SYSTEM_BASIC_INFORMATION info;
++    PHYSICAL_MEMORY_RANGE *ranges;
 +
 +    TRACE("\n");
 +
-+    if (!InterlockedCompareExchange(&once, 1, 0))
-+    {
-+        NtQuerySystemInformation(SystemBasicInformation, &info, sizeof(info), NULL);
-+        range.BaseAddress.QuadPart = info.MmLowestPhysicalPage;
-+        range.NumberOfBytes.QuadPart = info.MmNumberOfPhysicalPages * info.PageSize;
-+    }
++    if (NtQuerySystemInformation( SystemBasicInformation, &info, sizeof(info), NULL )) return NULL;
++    if (!(ranges = ExAllocatePool( NonPagedPool, 2 * sizeof(*ranges) ))) return NULL;
 +
-+    return &range;
++    ranges[0].BaseAddress.QuadPart = (ULONGLONG)info.MmLowestPhysicalPage * info.PageSize;
++    ranges[0].NumberOfBytes.QuadPart = (ULONGLONG)info.MmNumberOfPhysicalPages * info.PageSize;
++    ranges[1].BaseAddress.QuadPart = 0;
++    ranges[1].NumberOfBytes.QuadPart = 0;
++    return ranges;
 +}
 +
 +/***********************************************************************
@@ -254,7 +263,7 @@ index b3f4575..a6d728d 100644
  /***********************************************************************
   *           MmMapIoSpace   (NTOSKRNL.EXE.@)
   */
-@@ -4295,9 +4469,43 @@ BOOLEAN WINAPI SePrivilegeCheck(PRIVILEGE_SET *privileges, SECURITY_SUBJECT_CONT
+@@ -4295,9 +4479,43 @@ BOOLEAN WINAPI SePrivilegeCheck(PRIVILEGE_SET *privileges, SECURITY_SUBJECT_CONT
   */
  NTSTATUS WINAPI SeLocateProcessImageName(PEPROCESS process, UNICODE_STRING **image_name)
  {
@@ -301,7 +310,24 @@ index b3f4575..a6d728d 100644
  }
  
  /*********************************************************************
-@@ -4627,6 +4835,14 @@ void WINAPI KeUnstackDetachProcess(KAPC_STATE *apc_state)
+@@ -4358,9 +4576,15 @@ void WINAPI KeLeaveGuardedRegion(void)
+ 
+ static const WCHAR token_type_name[] = {'T','o','k','e','n',0};
+ 
++static void *create_token_object( HANDLE handle )
++{
++    return alloc_kernel_object( SeTokenObjectType, handle, 0, 0 );
++}
++
+ static struct _OBJECT_TYPE token_type =
+ {
+-    token_type_name
++    token_type_name,
++    create_token_object
+ };
+ 
+ POBJECT_TYPE SeTokenObjectType = &token_type;
+@@ -4627,6 +4851,14 @@ void WINAPI KeUnstackDetachProcess(KAPC_STATE *apc_state)
      FIXME("apc_state %p stub.\n", apc_state);
  }
  
@@ -317,7 +343,7 @@ index b3f4575..a6d728d 100644
  {
      FIXME(": stub.\n");
 diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
-index 4426e50..955750b 100644
+index 4426e50..629bb8f 100644
 --- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
 +++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
 @@ -52,12 +52,16 @@
@@ -347,8 +373,9 @@ index 4426e50..955750b 100644
  @ stub KeConnectInterrupt
  @ stub KeDcacheFlushCount
  @ stdcall KeDelayExecutionThread(long long ptr)
- @ stub KeDeregisterBugCheckCallback
+-@ stub KeDeregisterBugCheckCallback
 -@ stub KeDeregisterBugCheckReasonCallback
++@ stdcall KeDeregisterBugCheckCallback(ptr)
 +@ stdcall KeDeregisterBugCheckReasonCallback(ptr)
  @ stub KeDetachProcess
  @ stub KeDisconnectInterrupt
@@ -427,22 +454,21 @@ index 4426e50..955750b 100644
  @ stdcall PsReleaseProcessExitSynchronization(ptr)
  @ stdcall PsRemoveCreateThreadNotifyRoutine(ptr)
 diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
-index d9db6f6..57ce799 100644
+index d9db6f6..4cfbd73 100644
 --- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
 +++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
-@@ -55,7 +55,11 @@ struct _EPROCESS
+@@ -55,7 +55,10 @@ struct _EPROCESS
  {
      DISPATCHER_HEADER header;
      PROCESS_BASIC_INFORMATION info;
 +    KERNEL_USER_TIMES times;
      BOOL wow64;
 +    DWORD session_id;
-+    PACCESS_TOKEN token;
 +    char imageName[15];
  };
  
  struct _KTHREAD
-@@ -72,6 +76,12 @@ struct _ETHREAD
+@@ -72,6 +75,12 @@ struct _ETHREAD
      struct _KTHREAD kthread;
  };
  
@@ -512,3 +538,53 @@ index 2183df3..4674a3a 100644
  static void CALLBACK ke_timer_complete_proc(PTP_CALLBACK_INSTANCE instance, void *timer_, PTP_TIMER tp_timer)
  {
      KTIMER *timer = timer_;
+diff --git a/server/token.c b/server/token.c
+index 5ce7298..4372763 100644
+--- a/server/token.c
++++ b/server/token.c
+@@ -115,6 +115,7 @@ struct token
+     struct acl    *default_dacl;    /* the default DACL to assign to objects created by this user */
+     int            impersonation_level; /* impersonation level this token is capable of if non-primary token */
+     int            elevation;       /* elevation type */
++    struct list    kernel_object;   /* list of kernel object pointers */
+ };
+ 
+ struct privilege
+@@ -136,6 +137,7 @@ static void token_dump( struct object *obj, int verbose );
+ static void token_destroy( struct object *obj );
+ static int token_set_sd( struct object *obj, const struct security_descriptor *sd,
+                          unsigned int set_info );
++static struct list *token_get_kernel_obj_list( struct object *obj );
+ 
+ static const struct object_ops token_ops =
+ {
+@@ -157,7 +159,7 @@ static const struct object_ops token_ops =
+     no_link_name,              /* link_name */
+     NULL,                      /* unlink_name */
+     no_open_file,              /* open_file */
+-    no_kernel_obj_list,        /* get_kernel_obj_list */
++    token_get_kernel_obj_list, /* get_kernel_obj_list */
+     no_close_handle,           /* close_handle */
+     token_destroy              /* destroy */
+ };
+@@ -176,6 +178,12 @@ static int token_set_sd( struct object *obj, const struct security_descriptor *s
+     return default_set_sd( obj, sd, set_info & ~LABEL_SECURITY_INFORMATION );
+ }
+ 
++static struct list *token_get_kernel_obj_list( struct object *obj )
++{
++    struct token *token = (struct token *)obj;
++    return &token->kernel_object;
++}
++
+ void security_set_thread_token( struct thread *thread, obj_handle_t handle )
+ {
+     if (!handle)
+@@ -484,6 +492,7 @@ static struct token *create_token( unsigned int primary, unsigned int session_id
+             allocate_luid( &token->modified_id );
+         list_init( &token->privileges );
+         list_init( &token->groups );
++        list_init( &token->kernel_object );
+         token->primary = primary;
+         token->session_id = session_id;
+         /* primary tokens don't have impersonation levels */
