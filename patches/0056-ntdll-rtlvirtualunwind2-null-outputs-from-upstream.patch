@@ -1,0 +1,126 @@
+ntdll: RtlVirtualUnwind2 on x64 takes NULL for the outputs a caller does not ask for, as upstream Wine has it.
+
+Backport of upstream Wine a55cddce98 (Paul Gofman, 2026-04-17, "ntdll: Do not crash in
+RtlVirtualUnwind2() in some cases of NULL output parameters on x64.", in Wine 11.8), upstream
+code unchanged, its test change in dlls/ntdll/tests included (the build passes --disable-tests).
+The CrossOver 26.3 tree (Wine 11.0) has dlls/ntdll/unwind.c from before that commit, and no other
+patch here touches the file, so its place in the series does not matter. After it the x64
+RtlVirtualUnwind2 reads the same as Wine 11.18's, which the arm64 line already builds.
+
+Before it, the x64 RtlVirtualUnwind2 wrote through handler_ret on each of its three ways out (a
+leaf function, a PC on an epilog, the end of the unwind) and through data on the leaf way, so a
+caller that passes NULL for an output it does not want got a write to address 0 inside ntdll.
+After it handler_ret may always be NULL, and data may be NULL when type asks for no handler. data
+is still written when a handler is asked for and found, as upstream has it. Upstream's test makes
+those calls on function bodies and epilogs and expects them to succeed. Its leaf function case is
+compiled out ("crashes before Win10 21H2"), so only the program below exercises the leaf path.
+
+A test program (unwind2null.exe, one case per process) calls RtlVirtualUnwind2 with each NULL
+output on a leaf, on a function body with and without a handler, and on an epilog. On
+x64-crossover26.3-r35 and x64-sikarugir10.0_6-r30 (M1 Pro, macOS 27.0, 2026-12-25) the control
+case with every output given returns the handler and its data, and all seven NULL cases fault on
+a write to address 0 in ntdll.dll (r35 at ntdll+0x3be09, 0x3be18, 0x3b3d3 and 0x3b929). This
+patch has not been run yet, it needs a CI build.
+
+For Forza Horizon 4 (highball#268). A player (hz826, 2026-11-04) got the Steam release to
+gameplay on r29 with several local changes, one of them this commit patched by hand into r29's
+x86_64 ntdll.dll after the game crashed at the end of its device optimization on a null write in
+RtlVirtualUnwind2. The instructions their script rewrites in r29's ntdll.dll sit at the same
+addresses in r35's, where the faults above happen. This alone does not make the game start: the
+wait on Wine's loader lock while it loads steamclient64.dll and the Xbox sign-in page are separate.
+
+diff --git a/dlls/ntdll/tests/unwind.c b/dlls/ntdll/tests/unwind.c
+--- a/dlls/ntdll/tests/unwind.c
++++ b/dlls/ntdll/tests/unwind.c
+@@ -2959,8 +2959,52 @@ static void call_virtual_unwind_x86( int testnum, const struct unwind_test_x86 *
+ 
+         if (pRtlVirtualUnwind2)
+         {
+-            CONTEXT new_context = context;
++            CONTEXT new_context;
++
++            new_context = context;
++            status = pRtlVirtualUnwind2( UNW_FLAG_NHANDLER, (ULONG_PTR)code_mem, orig_rip,
++                                         test->unwind_info ? &runtime_func : NULL, &new_context,
++                                         NULL, NULL, &frame, &ctx_ptr, NULL, NULL, NULL, 0 );
++            ok( !status, "got %#lx.\n", status );
+ 
++            new_context = context;
++            data = (void *)0xdeadbeef;
++            status = pRtlVirtualUnwind2( UNW_FLAG_NHANDLER, (ULONG_PTR)code_mem, orig_rip,
++                                         test->unwind_info ? &runtime_func : NULL, &new_context,
++                                         NULL, &data, &frame, &ctx_ptr, NULL, NULL, NULL, 0 );
++            ok( !status, "got %#lx.\n", status );
++            ok( data == (void *)0xdeadbeef, "got %p.\n", data );
++
++            new_context = context;
++            data = (void *)0xdeadbeef;
++            status = pRtlVirtualUnwind2( UNW_FLAG_EHANDLER, (ULONG_PTR)code_mem, orig_rip,
++                                         test->unwind_info ? &runtime_func : NULL, &new_context,
++                                         NULL, &data, &frame, &ctx_ptr, NULL, NULL, NULL, 0 );
++            ok( !status, "got %#lx.\n", status );
++            if (test->results[i].handler)
++                ok( *(DWORD *)data == 0x08070605, "got %#lx.\n", *(DWORD *)data );
++            else
++                ok( data == (void *)0xdeadbeef, "got %p.\n", data );
++
++            new_context = context;
++            handler = (void *)0xdeadbeef;
++            status = pRtlVirtualUnwind2( UNW_FLAG_NHANDLER, (ULONG_PTR)code_mem, orig_rip,
++                                         test->unwind_info ? &runtime_func : NULL, &new_context,
++                                         NULL, NULL, &frame, &ctx_ptr, NULL, NULL, &handler, 0 );
++            ok( !status, "got %#lx.\n", status );
++            ok( !handler, "got %p.\n", handler );
++
++            new_context = context;
++            handler = (void *)0xdeadbeef;
++            data = (void *)0xdeadbeef;
++            status = pRtlVirtualUnwind2( UNW_FLAG_NHANDLER, (ULONG_PTR)code_mem, orig_rip,
++                                         test->unwind_info ? &runtime_func : NULL, &new_context,
++                                         NULL, &data, &frame, &ctx_ptr, NULL, NULL, &handler, 0 );
++            ok( !status, "got %#lx.\n", status );
++            ok( !handler, "got %p.\n", handler );
++            ok( data == (void *)0xdeadbeef, "got %p.\n", data );
++
++            new_context = context;
+             handler = (void *)0xdeadbeef;
+             data = (void *)0xdeadbeef;
+             status = pRtlVirtualUnwind2( UNW_FLAG_EHANDLER, (ULONG_PTR)code_mem, orig_rip,
+diff --git a/dlls/ntdll/unwind.c b/dlls/ntdll/unwind.c
+--- a/dlls/ntdll/unwind.c
++++ b/dlls/ntdll/unwind.c
+@@ -2072,8 +2072,8 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
+     {
+         context->Rip = *(ULONG64 *)context->Rsp;
+         context->Rsp += sizeof(ULONG64);
+-        *data = NULL;
+-        *handler_ret = NULL;
++        if (type) *data = NULL;
++        if (handler_ret) *handler_ret = NULL;
+         return STATUS_SUCCESS;
+     }
+ 
+@@ -2108,7 +2108,7 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
+                 TRACE("inside epilog.\n");
+                 interpret_epilog( (BYTE *)pc, context, ctx_ptr );
+                 *frame_ret = info->frame_reg ? context->Rsp - 8 : frame;
+-                *handler_ret = NULL;
++                if (handler_ret) *handler_ret = NULL;
+                 return STATUS_SUCCESS;
+             }
+         }
+@@ -2189,12 +2189,12 @@ NTSTATUS WINAPI RtlVirtualUnwind2( ULONG type, ULONG_PTR base, ULONG_PTR pc,
+         context->Rsp += sizeof(ULONG64);
+     }
+ 
+-    *handler_ret = NULL;
++    if (handler_ret) *handler_ret = NULL;
+ 
+     if (!(info->flags & type)) return STATUS_SUCCESS;  /* no matching handler */
+     if (prolog_offset != ~0) return STATUS_SUCCESS;  /* inside prolog */
+ 
+-    *handler_ret = (PEXCEPTION_ROUTINE)((char *)base + handler_data->handler);
++    if (handler_ret) *handler_ret = (PEXCEPTION_ROUTINE)((char *)base + handler_data->handler);
+     *data = &handler_data->handler + 1;
+     return STATUS_SUCCESS;
+ }

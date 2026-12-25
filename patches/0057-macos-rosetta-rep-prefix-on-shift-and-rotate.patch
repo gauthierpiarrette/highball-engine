@@ -1,0 +1,273 @@
+ntdll: under Rosetta, a rotate or shift with an F2 or F3 prefix runs as if the prefix weren't there.
+
+Rosetta raises an invalid-opcode fault on the rotate and shift group (opcodes C0, C1, D0, D1,
+D2, D3) when it carries a repeat prefix, F2 or F3. x86 processors ignore the prefix there, and
+obfuscated code relies on that. Wine passed the fault on as EXCEPTION_ILLEGAL_INSTRUCTION, so
+Men of War (Steam 7830, the Steam and the GOG copy) stopped in Wine's debugger at
+mow.exe+0xB1E227 on F2 D3 CD (repne ror ebp,cl), in code the game unpacks at run time. It did
+so on the Wine 11 engine r35 and on the default Wine 10 engine r30 alike (highball-db#1480, the
+bytes read with winedbg by the reporter, M3 iMac, macOS 27.2).
+
+Measured on an M1 Pro, macOS 27.0, RosettaUpdateAuto 1.0.0.0.1788432274, 2026-12-25, with
+repprobe.exe (32-bit and 64-bit builds, each form in a new page under a vectored handler) on
+r35 and r30. Every F2 or F3 form tried of rol, ror, rcl, rcr, shl, sal (/6) and sar raised
+c000001d at the instruction itself: by %cl, by 1 and by an immediate, on 8, 16, 32 and 64-bit
+registers, on the one memory operand tried, and with the prefix before or after 66 or a segment
+prefix, doubled or mixed. shr (/5) with the prefix ran and gave the right result. Both engines
+printed byte-identical output, and a plain macOS x86_64 program with no Wine faults on the same
+forms, so the refusal is Rosetta's. The rest of the reporter's 32 bytes runs on r30.
+
+emulate_rep_shift() now runs first in the invalid-opcode case on macOS. It reads the legacy
+prefixes, a REX prefix in 64-bit code (CS is cs64_sel, and cs32_sel code has none), the opcode
+and a register ModRM. When an F2 or F3 was among the prefixes, it runs the same rotate or shift
+without the prefix on the thread's register value with the thread's CF, PF, AF, ZF, SF and OF,
+writes both back and steps over the instruction. %ah to %bh, the untouched upper bits of 8 and
+16-bit operands and the zero-extension of 32-bit results work as on hardware. OF after shl by
+an immediate of 2 or more is undefined, and Rosetta clears it there (7200 of 7200 random cases,
+where shl by %cl computes it), so this does too. A memory operand, LOCK, a REX byte before the
+legacy prefixes, or any other opcode takes the old path and still raises the illegal
+instruction. CrossOver's CET and XGETBV hacks never match the same bytes.
+
+Checked with hostprobe, a plain macOS x86_64 program that includes this function's code
+unchanged and calls it from its SIGILL handler: 33,600 faulting cases (every opcode, /0 to /7,
+8 to 64-bit, every register but %rsp, counts 0 to 255, random values and flags, five prefix
+orders) left all 15 registers and the six flags exactly as Rosetta leaves them for the
+instruction without the prefix. Five made-up 32-bit contexts gave the same results. It declined
+memory operands, LOCK, F2 on other opcodes, a 48 byte in 32-bit code and short reads. On r35 a
+32-bit program's own %cs (0x107) is the SegCs Wine reports for its F2 D3 CD fault, and that
+SegCs is CS_sig as save_context copied it, so the cs32_sel check holds for 32-bit games. The
+patched file passes clang -fsyntax-only -Wall with a hand-written config.h. No engine has been
+built with this patch yet, and Men of War has not been run on one.
+
+Checked again in a running Wine process, 2026-12-25 on the same Mac: the same function, built
+into a test library that DYLD_INSERT_LIBRARIES loads into r35's processes ahead of Wine's
+SIGILL handler, steps over the instruction and returns from the signal handler as this patch
+does. That is a test aid, not this patch built into ntdll. With it, every F2 or F3 register
+form of the shift group in a 32-bit and a 64-bit test program ran and matched the same bytes
+run without the prefix, values and flags, and the reporter's 32 bytes ran from their first
+byte. The memory form, F2 0F CD, F2 0F B7 EE, LOCK, and a REX byte before F2 still raised
+c000001d.
+
+Each emulated instruction costs a signal. In a plain macOS program on the M1 Pro that is 39 to
+52 us per F2 D3 CD (sigcost.c, two runs of 200,000), against 3 ns for D3 CD. In the r35 process
+above it was 31 to 38 us (200,000 in a loop, 32-bit), and the built handler adds save_context.
+That is fine for code that runs now and then, and slow if a game runs such an instruction in a
+hot loop.
+
+Rosetta's fault also changes the page it happened in, with this patch or without it. Measured on
+r35 (32-bit and 64-bit) and in a plain macOS program: after Rosetta raised its invalid-opcode
+fault in a page, a later write to that page faults (CrossOver's hack 24945 in
+virtual_handle_fault answers it with an mprotect round trip, and a plain macOS program gets
+SIGBUS), a valid instruction written over the faulting one keeps faulting (5 runs of 5), and
+code rewritten at an address Rosetta had already run in that page can keep running the old code
+with no fault at all (mov eax,2 written over mov eax,1 returned 1 in 3 runs of 5). A page that
+never had the fault behaved in all 4 runs that reached it. So a program that rewrites code in
+that page can still go wrong after this patch steps over the instruction, and a later fault
+there can show bytes in memory that are not what Rosetta runs. Code that is unpacked once and
+then only run keeps working, as a loop of 200,000 F2 D3 CD did in the r35 process.
+
+It applies to 0001-0055 without offsets. With highball-engine PR #73's 0048 applied first, the
+second hunk needs fuzz 1, which patch -p1 accepts. Refresh it if #73 lands first.
+
+Not covered: Rosetta refuses F2 and F3 on other ordinary instructions too, measured in the same
+macOS program on register forms. Those are mul, imul, div and idiv, cmovcc, setcc, movzx,
+movsx, movsxd, bswap, shld, cwde, cdq, lahf, sahf, cmc, clc and cld. ALU operations, mov, test,
+inc, dec, not, neg, xchg, the bt family, shrd, xadd, cmpxchg, stc and branches run with the
+prefix ignored. Memory forms were not scanned, but F2 on lea (8D, three forms tried) and on
+movzx with a memory operand also faults, while mov, add and test with a memory operand run. If
+the game next stops on one of the refused forms, this function is where it would go.
+
+The default Wine 10 engine faults the same way but ships Sikarugir's prebuilt binaries, so this
+patch does not reach it.
+
+Upstream: not sent.
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index 4fcc87a..8a0dd05 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2072,6 +2072,175 @@ static inline BOOL emulate_xgetbv( ucontext_t *sigcontext, CONTEXT *context )
+     TRACE_(seh)( "emulated an XGETBV instruction\n" );
+     return TRUE;
+ }
++
++/***********************************************************************
++ *           rep_shift_reg
++ *
++ * The signal context's copy of a general register, by its x86 encoding number.
++ */
++static inline DWORD64 *rep_shift_reg( ucontext_t *sigcontext, unsigned int index )
++{
++    switch (index)
++    {
++    case 0:  return (DWORD64 *)&RAX_sig(sigcontext);
++    case 1:  return (DWORD64 *)&RCX_sig(sigcontext);
++    case 2:  return (DWORD64 *)&RDX_sig(sigcontext);
++    case 3:  return (DWORD64 *)&RBX_sig(sigcontext);
++    case 4:  return (DWORD64 *)&RSP_sig(sigcontext);
++    case 5:  return (DWORD64 *)&RBP_sig(sigcontext);
++    case 6:  return (DWORD64 *)&RSI_sig(sigcontext);
++    case 7:  return (DWORD64 *)&RDI_sig(sigcontext);
++    case 8:  return (DWORD64 *)&R8_sig(sigcontext);
++    case 9:  return (DWORD64 *)&R9_sig(sigcontext);
++    case 10: return (DWORD64 *)&R10_sig(sigcontext);
++    case 11: return (DWORD64 *)&R11_sig(sigcontext);
++    case 12: return (DWORD64 *)&R12_sig(sigcontext);
++    case 13: return (DWORD64 *)&R13_sig(sigcontext);
++    case 14: return (DWORD64 *)&R14_sig(sigcontext);
++    default: return (DWORD64 *)&R15_sig(sigcontext);
++    }
++}
++
++/* One rotate or shift by %cl, without a prefix, with the program's arithmetic flags in and out.
++ * The pushes first step over the red zone under this frame. */
++#define REP_SHIFT_INSN(insn) \
++    __asm__ volatile( "subq $128,%%rsp\n\t" \
++                      "pushq %1\n\t" \
++                      "popfq\n\t" \
++                      insn " %%cl,%0\n\t" \
++                      "pushfq\n\t" \
++                      "popq %1\n\t" \
++                      "addq $128,%%rsp" \
++                      : "+r" (val), "+r" (flags) : "c" (count) : "cc" )
++
++#define REP_SHIFT_SIZE(type) \
++    do \
++    { \
++        type val = value; \
++        switch (op) \
++        { \
++        case 0:  REP_SHIFT_INSN( "rol" ); break; \
++        case 1:  REP_SHIFT_INSN( "ror" ); break; \
++        case 2:  REP_SHIFT_INSN( "rcl" ); break; \
++        case 3:  REP_SHIFT_INSN( "rcr" ); break; \
++        case 5:  REP_SHIFT_INSN( "shr" ); break; \
++        case 7:  REP_SHIFT_INSN( "sar" ); break; \
++        default: REP_SHIFT_INSN( "shl" ); break;  /* /4, and /6, which processors run as shl */ \
++        } \
++        value = val; \
++    } while (0)
++
++static DWORD64 rep_shift_exec( unsigned int op, unsigned int size, DWORD64 value, BYTE count, DWORD64 *eflags )
++{
++    DWORD64 flags = (*eflags & 0x8d5) | 0x202;  /* CF PF AF ZF SF OF, and IF */
++
++    switch (size)
++    {
++    case 1:  REP_SHIFT_SIZE( BYTE ); break;
++    case 2:  REP_SHIFT_SIZE( WORD ); break;
++    case 4:  REP_SHIFT_SIZE( DWORD ); break;
++    default: REP_SHIFT_SIZE( DWORD64 ); break;
++    }
++    *eflags = (*eflags & ~(DWORD64)0x8d5) | (flags & 0x8d5);
++    return value;
++}
++
++#undef REP_SHIFT_SIZE
++#undef REP_SHIFT_INSN
++
++/***********************************************************************
++ *           emulate_rep_shift
++ *
++ * Rosetta raises an invalid-opcode fault on a rotate or shift (C0, C1, D0, D1, D2, D3) that
++ * carries an F2 or F3 prefix. x86 processors ignore that prefix there, and obfuscated code
++ * relies on it (Men of War's mow.exe stops on F2 D3 CD, repne ror ebp,cl). Run the instruction
++ * without the prefix on the faulting thread's register and step over it, in 64-bit and in
++ * 32-bit code. A memory operand, a LOCK prefix or any other opcode keeps the exception.
++ */
++static inline BOOL emulate_rep_shift( ucontext_t *sigcontext, CONTEXT *context )
++{
++    BYTE instr[15], opcode, modrm, count;
++    unsigned int len = virtual_uninterrupted_read_memory( (BYTE *)context->Rip, instr, sizeof(instr) );
++    unsigned int i, rex = 0, rep = 0, opsize = 4, size, op, index, shift = 0;
++    BOOL is64 = CS_sig(sigcontext) == cs64_sel;
++    DWORD64 *reg, mask, value, eflags;
++
++    if (!is64 && CS_sig(sigcontext) != cs32_sel) return FALSE;
++
++    for (i = 0; i < len; i++)
++    {
++        switch (instr[i])
++        {
++        case 0xf2: /* repne */
++        case 0xf3: /* rep */
++            rep = 1;
++            continue;
++        case 0x66: /* opcode size */
++            opsize = 2;
++            continue;
++        case 0x26: /* %es: */
++        case 0x2e: /* %cs: */
++        case 0x36: /* %ss: */
++        case 0x3e: /* %ds: */
++        case 0x64: /* %fs: */
++        case 0x65: /* %gs: */
++        case 0x67: /* addr size */
++            continue;
++        }
++        break;
++    }
++    if (!rep) return FALSE;
++    if (is64 && i < len && (instr[i] & 0xf0) == 0x40) rex = instr[i++];
++    if (len - i < 2) return FALSE;
++    opcode = instr[i++];
++    modrm = instr[i++];
++
++    switch (opcode)
++    {
++    case 0xc0: /* shift r/m8, imm8 */
++    case 0xc1: /* shift r/m, imm8 */
++        if (i >= len) return FALSE;
++        count = instr[i++];
++        break;
++    case 0xd0: /* shift r/m8, 1 */
++    case 0xd1: /* shift r/m, 1 */
++        count = 1;
++        break;
++    case 0xd2: /* shift r/m8, %cl */
++    case 0xd3: /* shift r/m, %cl */
++        count = RCX_sig(sigcontext) & 0xff;
++        break;
++    default:
++        return FALSE;
++    }
++    if ((modrm >> 6) != 3) return FALSE;  /* register operand only */
++
++    if (!(opcode & 1)) size = 1;
++    else if (rex & 8) size = 8;
++    else size = opsize;
++    op = (modrm >> 3) & 7;
++    index = (modrm & 7) | ((rex & 1) << 3);
++    if (size == 1 && !rex && (index & 4))  /* %ah, %ch, %dh, %bh */
++    {
++        index &= 3;
++        shift = 8;
++    }
++    reg = rep_shift_reg( sigcontext, index );
++    mask = size == 8 ? ~(DWORD64)0 : ((DWORD64)1 << (size * 8)) - 1;
++    eflags = EFL_sig(sigcontext);
++    value = rep_shift_exec( op, size, (*reg >> shift) & mask, count, &eflags ) & mask;
++    /* OF is undefined after a shift by 2 or more. Rosetta clears it for shl by an immediate
++     * and computes it for shl by %cl; give what the unprefixed immediate form gives. */
++    if (opcode <= 0xc1 && (op == 4 || op == 6) && (count & (size == 8 ? 0x3f : 0x1f)) > 1)
++        eflags &= ~(DWORD64)0x800;
++    if (size >= 4) *reg = value;  /* a 32-bit result clears the upper half */
++    else *reg = (*reg & ~(mask << shift)) | (value << shift);
++    EFL_sig(sigcontext) = eflags;
++
++    RIP_sig(sigcontext) += i;
++    TRACE_(seh)( "emulated a rotate or shift with a repeat prefix, length %u\n", i );
++    return TRUE;
++}
+ #endif
+ 
+ /***********************************************************************
+@@ -2613,6 +2782,8 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *sigcontext )
+         break;
+     case TRAP_x86_PRIVINFLT:   /* Invalid opcode exception */
+ #ifdef __APPLE__
++        /* Rosetta refuses F2 and F3 on rotates and shifts */
++        if (emulate_rep_shift( ucontext, &context.c )) return;
+         /* CW HACK 20186 */
+         if (handle_cet_nop( ucontext, &context.c )) return;
+         /* CW HACK 23427 */
