@@ -51,6 +51,7 @@ Kinds are explained in the [top-level README](../README.md#patches-at-a-glance).
 | `0064` gdi32-d3dkmt-set-process-scheduling-priority-class | Steam's client service ended on an unimplemented import, Steam's main loop stalled and the game froze when its overlay opened. | the Steam overlay | general | the Intel line's 0030 |
 | `0065` ntdll-server-msync-on-the-arm64-line | The arm64 line had no msync, so a bottle's msync setting did nothing and every wait went to wineserver; Forza Horizon 6 showed Low Streaming Bandwidth above 200 km/h. | every arm64 bottle in practice (msync is Highball's default sync; WINEMSYNC=1) | macOS | CrossOver 26.3.0's msync (Marc-Aurel Zent, LGPL-2.1 or later, the tarball in `inputs.json`), ported to inproc sync; server protocol 963 |
 | `0066` winemac-macdrv-functions-for-dxmt | winemac.so did not export `macdrv_functions`, so DXMT could not create its Metal view and every swapchain failed. | DXMT on this line | Highball | the table CrossOver's tree exports, written for 11.18; not for WineHQ |
+| `0067` server-tcp-table-state-change | wineserver ended on an assertion when a TCP socket changed state during a connection table query, taking the whole prefix with it. | programs that read the TCP table while connecting (Steam at start) | general | not sent |
 
 ## Details
 
@@ -498,3 +499,13 @@ The patch is not enough to ship DXMT here. An engine also needs DXMT's `aarch64-
 `renderers/dxmt`, `winemetal.dll` where a prefix gets its placeholder (Wine 11 does not load a builtin that has no file
 in `system32`), and, in this engine layout, an rpath from `winemetal.so` to `engine/lib/wine/aarch64-unix`
 (`@loader_path/../../../../engine/lib/wine/aarch64-unix`) so it finds `winemac.so` and `ntdll.so`.
+### TCP table queries and changing sockets (0067)
+
+`get_tcp_connections` counts the matching sockets and then fills the reply in a second pass. A socket's state comes from
+the host kernel, so with a state filter the two passes can disagree; one extra match hit `assert( info->count )` in
+`enum_tcp_connections` and wineserver exited (two of three Steam starts on an M5 Max, 2026-11-25).
+`tests/tcp-table/tcpstress.c` (loopback connections opening and closing on four threads, four threads calling
+`GetExtendedTcpTable`) on an M5 Max, macOS 27.2, 2026-11-29, wineserver built from the pinned tarball and the series:
+without `0067` it died with `Assertion failed: (info->count), function enum_tcp_connections` within the first five
+seconds; with it the full 45 s run finished with no failed query. When fewer sockets match in the second pass the reply
+now reports only the entries it filled, and the unused tail is zeroed instead of reaching the client uninitialized.
