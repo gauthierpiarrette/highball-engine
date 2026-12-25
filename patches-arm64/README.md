@@ -52,6 +52,8 @@ Kinds are explained in the [top-level README](../README.md#patches-at-a-glance).
 | `0065` ntdll-server-msync-on-the-arm64-line | The arm64 line had no msync, so a bottle's msync setting did nothing and every wait went to wineserver; Forza Horizon 6 showed Low Streaming Bandwidth above 200 km/h. | every arm64 bottle in practice (msync is Highball's default sync; WINEMSYNC=1) | macOS | CrossOver 26.3.0's msync (Marc-Aurel Zent, LGPL-2.1 or later, the tarball in `inputs.json`), ported to inproc sync; server protocol 963 |
 | `0066` winemac-macdrv-functions-for-dxmt | winemac.so did not export `macdrv_functions`, so DXMT could not create its Metal view and every swapchain failed. | DXMT on this line | Highball | the table CrossOver's tree exports, written for 11.18; not for WineHQ |
 | `0067` server-tcp-table-state-change | wineserver ended on an assertion when a TCP socket changed state during a connection table query, taking the whole prefix with it. | programs that read the TCP table while connecting (Steam at start) | general | not sent; the Intel line's 0047 |
+| `0070` msync-unregister-early-return | The wineserver could grow until memory ran out, flooding the log with msync warnings, because waits that returned early left their registration behind. | My Summer Car on the Intel line (highball#224), any program that waits on several objects in a loop | general | not sent; the Intel line's 0014 |
+| `0071` msync-waitall-abandoned-mutex | WaitAll on a set holding an abandoned mutex spun on one core forever and ignored its timeout. | any program that waits on all of several objects, one of them a mutex whose owner exited | general | not sent; the Intel line's 0052 |
 
 ## Details
 
@@ -509,3 +511,12 @@ the host kernel, so with a state filter the two passes can disagree; one extra m
 without `0067` it died with `Assertion failed: (info->count), function enum_tcp_connections` within the first five
 seconds; with it the full 45 s run finished with no failed query. When fewer sockets match in the second pass the reply
 now reports only the entries it filled, and the unused tail is zeroed instead of reaching the client uninitialized.
+
+### msync fixes from the Intel line (0070, 0071)
+
+`0065` took CrossOver 26.3.0's msync as published, so the fixes the Intel line made to the same files were missing here.
+`0070` is the Intel line's `0014` with its hunks at the same lines (0065's `msync.c` and `server/msync.c` are byte
+identical to the source 0014 was written against): a multi-object wait that returns early takes its registration back,
+and the server unregisters every object before the signaled one. `0071` is the Intel line's `0052`: WaitAll treats an
+abandoned mutex as free in its first loop too, where it used to spin forever. The Intel line's `0005` (a yield after an
+auto-reset event's 0 to 1 set) is not ported, since it changes thread scheduling and has not been measured on this line.
