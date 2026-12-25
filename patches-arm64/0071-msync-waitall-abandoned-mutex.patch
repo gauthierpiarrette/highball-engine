@@ -14,7 +14,9 @@ WINEMSYNC=0 it returns 0x80 in under 1 ms for either order. With WINEMSYNC=1 it 
 the program at 96% CPU and the wineserver idle. tests/x64-fidelity/msync-pingpong.c checks it
 (abandon.waitall.*), in a helper thread so a spinning engine reports FAIL instead of hanging.
 
-This is the Intel line's patches/0052 for 0065's copy of msync, the same hunk 9 lines higher.
+This is the Intel line's patches/0055 for 0065's copy of msync, the same hunk 9 lines higher.
+With it the arm64 CI build (engine-arm64-wine-11.18-20261225T161445Z-msync-waitall, M1 Pro,
+macOS 27.0, 2026-12-25) passes msync-pingpong 21/21 with WINEMSYNC=1 and with WINEMSYNC=0.
 Upstream: msync is CrossOver's (and Sikarugir's) implementation, not WineHQ's.
 
 diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c

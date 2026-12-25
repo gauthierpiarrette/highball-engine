@@ -13,6 +13,8 @@ and exits, then WaitForMultipleObjects(2, {mutex, signaled event}, TRUE, 2000). 
 WINEMSYNC=0 it returns 0x80 in under 1 ms for either order. With WINEMSYNC=1 it never returns,
 the program at 96% CPU and the wineserver idle. tests/x64-fidelity/msync-pingpong.c checks it
 (abandon.waitall.*), in a helper thread so a spinning engine reports FAIL instead of hanging.
+With this patch the CI build engine-wine-11.0-20261225T184607Z-msync-waitall (same Mac) passes
+msync-pingpong 21/21 with WINEMSYNC=1 and with WINEMSYNC=0.
 
 The same loop is in patches-arm64's copy of msync (0065).
 Upstream: msync is CrossOver's (and Sikarugir's) implementation, not WineHQ's.
