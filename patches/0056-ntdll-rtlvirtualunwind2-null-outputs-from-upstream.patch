@@ -19,8 +19,9 @@ A test program (unwind2null.exe, one case per process) calls RtlVirtualUnwind2 w
 output on a leaf, on a function body with and without a handler, and on an epilog. On
 x64-crossover26.3-r35 and x64-sikarugir10.0_6-r30 (M1 Pro, macOS 27.0, 2026-12-25) the control
 case with every output given returns the handler and its data, and all seven NULL cases fault on
-a write to address 0 in ntdll.dll (r35 at ntdll+0x3be09, 0x3be18, 0x3b3d3 and 0x3b929). This
-patch has not been run yet, it needs a CI build.
+a write to address 0 in ntdll.dll (r35 at ntdll+0x3be09, 0x3be18, 0x3b3d3 and 0x3b929). On the CI
+build engine-wine-11.0-20261225T212637Z-intel-fixes-1225 (build-engine run 80, Wine from 0001 to 0058 with r35's other components, M1 Pro, macOS 27.0)
+all eight cases return 0, and the control case still gets the handler and its data.
 
 For Forza Horizon 4 (highball#268). A player (hz826, 2026-11-04) got the Steam release to
 gameplay on r29 with several local changes, one of them this commit patched by hand into r29's

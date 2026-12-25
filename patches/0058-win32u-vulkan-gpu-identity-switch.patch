@@ -48,8 +48,12 @@ The variable handling, copied unchanged from this patch, was compiled and run on
 empty, 0 and values that don't parse leave the vendor at 0x106b, 1002 and 0x1002 give 0x1002, a
 non-Apple vendor stays, and with 16 threads the notice prints once. On unpatched r35 a test
 program reads vendor 0x106b, device 0x1b000207, driverVersion 0x28a2, driverID 14 ("MoltenVK",
-"1.4.2"). The patched Wine itself has not been built or run, and DOOM Eternal has not been tried
-with it.
+"1.4.2"). On the CI build engine-wine-11.0-20261225T212637Z-intel-fixes-1225 (build-engine run 80, Wine from 0001 to 0058 with r35's other components, M1 Pro, macOS 27.0) the same program reads vendor 0x1002 through both calls with
+HB_VK_VENDOR_ID=0x1002, and 0x106b unset or with a value that does not parse, everything else
+unchanged. With the app's MoltenVK patch idtech-features as well (highball#985) and
+HB_MVK_IDTECH_FEATURES=1, tests/vulkan-gpu-identity/vkfeat.c reads vendor 0x1002, the four features
+and the extra subgroup stages, and vkCreateDevice succeeds with all four. DOOM Eternal has not been
+tried with it. The 32-bit path was not run.
 
 Public reports say the vendor is only the game's first check. voiatile got DOOM Eternal to its menu
 and an hour of play on an M4 Pro (CrossOver 26.3, a patched MoltenVK 1.4.3, MoltenVK issue 2830)

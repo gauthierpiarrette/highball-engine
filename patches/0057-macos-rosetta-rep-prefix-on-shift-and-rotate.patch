@@ -36,8 +36,10 @@ instruction without the prefix. Five made-up 32-bit contexts gave the same resul
 memory operands, LOCK, F2 on other opcodes, a 48 byte in 32-bit code and short reads. On r35 a
 32-bit program's own %cs (0x107) is the SegCs Wine reports for its F2 D3 CD fault, and that
 SegCs is CS_sig as save_context copied it, so the cs32_sel check holds for 32-bit games. The
-patched file passes clang -fsyntax-only -Wall with a hand-written config.h. No engine has been
-built with this patch yet, and Men of War has not been run on one.
+patched file passes clang -fsyntax-only -Wall with a hand-written config.h. On the CI build engine-wine-11.0-20261225T212637Z-intel-fixes-1225 (build-engine run 80, Wine from 0001 to 0058 with r35's other components, M1 Pro, macOS 27.0) repprobe gives 57 passes and 2 exceptions in
+the 32-bit build and 65 passes and 2 exceptions in the 64-bit one, where r35 has 28 and 32
+exceptions. The two left are the memory form and F2 0F CD, which this patch leaves alone. Men of
+War has not been run on it.
 
 Checked again in a running Wine process, 2026-12-25 on the same Mac: the same function, built
 into a test library that DYLD_INSERT_LIBRARIES loads into r35's processes ahead of Wine's
