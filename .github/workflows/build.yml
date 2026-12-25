@@ -41,10 +41,24 @@ jobs:
           for p in ../../../patches/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; patch -p1 < "$p"; done
       - name: AoE IV cache and executable guard tests
         run: bash tests/aoe4/run.sh "$GITHUB_WORKSPACE/src/sources/wine"
+      # Homebrew stopped bottling new versions for Intel Macs, so anything it installs or upgrades here
+      # is compiled from source. On 2026-12-12 that was 96 formulae, ccache alone pulled in LLVM, and the
+      # step ran into the job's five hour limit (run 48968931338). So: no auto update, no upgrades of what
+      # the runner image already has, install only what is missing, no ccache, fail loudly within an hour.
       - name: toolchain
+        timeout-minutes: 60
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           set -euo pipefail
-          brew install -q mingw-w64 bison pkg-config ccache gnutls freetype sdl2 libpng jpeg-turbo gstreamer molten-vk || true
+          need=()
+          for f in mingw-w64 bison pkg-config gnutls freetype sdl2 libpng jpeg-turbo gstreamer molten-vk; do
+            brew list --formula "$f" >/dev/null 2>&1 && echo "have $f" || need+=("$f")
+          done
+          if [ ${#need[@]} -gt 0 ]; then echo "installing ${need[*]}"; brew install -q "${need[@]}"; fi
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           x86_64-w64-mingw32-gcc --version | head -1
           i686-w64-mingw32-gcc --version | head -1
@@ -64,6 +78,8 @@ jobs:
       - name: configure and build
         run: |
           set -euo pipefail
+          # ccache only when the runner image already has it (see the toolchain step).
+          CCACHE=""; command -v ccache >/dev/null && CCACHE="ccache "
           mkdir -p build && cd build
           ../src/sources/wine/configure \
             --prefix="$PWD/../out/engine" \
@@ -74,9 +90,9 @@ jobs:
             --without-krb5 --without-netapi --without-oss --without-pulse \
             --without-sane --with-sdl --without-udev --without-usb --without-v4l2 --without-x \
             --disable-tests \
-            CC="ccache clang" CXX="ccache clang++" \
-            CROSSCC="ccache x86_64-w64-mingw32-gcc" \
-            i386_CC="ccache i686-w64-mingw32-gcc" x86_64_CC="ccache x86_64-w64-mingw32-gcc" \
+            CC="${CCACHE}clang" CXX="${CCACHE}clang++" \
+            CROSSCC="${CCACHE}x86_64-w64-mingw32-gcc" \
+            i386_CC="${CCACHE}i686-w64-mingw32-gcc" x86_64_CC="${CCACHE}x86_64-w64-mingw32-gcc" \
             i386_CFLAGS="-g -O2 -msse2 -mfpmath=sse -mincoming-stack-boundary=2"
           make -j"$(sysctl -n hw.ncpu)"
           make install-lib
