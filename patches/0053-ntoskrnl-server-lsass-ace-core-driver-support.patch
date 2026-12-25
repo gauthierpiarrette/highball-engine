@@ -26,9 +26,12 @@ stoicswe/Endfield_FineWine at f8f7f23b (patches/x64)/stage2-dwproton/ace-core 00
 Changed here: lsass.exe is started from ntoskrnl before a non-builtin driver's DriverInit instead
 of from wineboot in every prefix, and signals readiness through an event.
 Upstream: not in WineHQ; dw-proton and FineWine carry them.
-Verified so far: Arknights: Endfield on 2026-12-12 with the earlier form of PR #64 (M5 Pro,
-macOS 27.2, Highball 0.10.31, DXMT, msync); it played online. This reworked form is to be
-retested on the same Mac before review.
+Verified: Arknights: Endfield on 2026-12-12 with the earlier form of PR #64 (M5 Pro, macOS 27.2,
+Highball 0.10.31, DXMT, msync); it played online. This form on 2026-12-25, same Mac, over r37
+with 0048 to 0054 and HB_INT3_KI_DISPATCHERS=1: Endfield.exe started directly reached its SDK in
+14 to 15 s over two runs (22 s on the earlier form) and stopped there with error 10100, as it does
+without GRYPHLINK's sign-in. Not yet played online in this form.
+lsass.exe was not running after the prefix booted, and was running once ACE's driver had loaded.
 
 diff --git a/configure b/configure
 index eabe867..4c200fa 100755
