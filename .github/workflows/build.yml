@@ -52,13 +52,28 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_CORE_PIN: 252c29dbece147fa170e1755c0d68c18ffe3d651
         run: |
           set -euo pipefail
           need=()
           for f in mingw-w64 bison pkg-config gnutls freetype sdl2 libpng jpeg-turbo gstreamer molten-vk; do
             brew list --formula "$f" >/dev/null 2>&1 && echo "have $f" || need+=("$f")
           done
-          if [ ${#need[@]} -gt 0 ]; then echo "installing ${need[*]}"; brew install -q "${need[@]}"; fi
+          if [ ${#need[@]} -gt 0 ]; then
+            # Homebrew stopped bottling new versions for Intel Macs in the autumn of 2026, so today's
+            # formulae build gstreamer's whole closure from source (llvm, rust, go, dart, gtk4: run
+            # 51702221542 was still on openssl after the hour, 2026-12-25). homebrew-core as it was on
+            # 2026-09-01 still has Intel (sonoma) bottles for all of it, and old bottles stay on ghcr.io,
+            # so install from that snapshot. gstreamer is 1.28.6 there, the engines' runtime carries 1.28.
+            core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+            rm -rf "$core"; mkdir -p "$core"
+            git -C "$core" init -q
+            git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core
+            git -C "$core" fetch -q --depth 1 origin "$HOMEBREW_CORE_PIN"
+            git -C "$core" checkout -q FETCH_HEAD
+            echo "installing ${need[*]} from homebrew-core $HOMEBREW_CORE_PIN"
+            HOMEBREW_NO_INSTALL_FROM_API=1 brew install -q "${need[@]}"
+          fi
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
           x86_64-w64-mingw32-gcc --version | head -1
           i686-w64-mingw32-gcc --version | head -1
