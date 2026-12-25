@@ -44,7 +44,7 @@ yet. The paragraphs under the table give the details and the measurements.
 | `0033` ntdll-steam-game-identity | Steam games can appear as Wine or the launcher in macOS. | Games started through Windows Steam | macOS | not sent | ZeLebo |
 | `0034` ntdll-dualstack-ipv4-options | Online sessions never started: macOS refuses IPv4 options on a dual-stack UDP socket, so the game closed its socket. | Forza Horizon 6 (online) | macOS | not sent; same change as MacGameFix#73 | prsloan |
 | `0035` ws2_32-sio-udp-netreset-from-upstream | `SIO_UDP_NETRESET` failed with 10045, set by the same game socket right before matchmaking. | Forza Horizon 6 (online) | general | backport of Wine 19d5fbd382 (in 11.19) | Mikhail Zhadanov |
-| [`0037` winemac-opt-in-native-game-windows](0037-winemac-opt-in-native-game-windows.patch) | Adds the macOS fullscreen button to ordinary decorated game windows. | Games with a per-executable `NativeGameWindow` setting | macOS (opt-in) | not sent | Highball |
+| [`0037` winemac-opt-in-native-game-windows](0037-winemac-opt-in-native-game-windows.patch) | Adds the macOS fullscreen button to ordinary decorated game windows. | Games with a per-executable `NativeGameWindow` setting | macOS (opt-in) | not sent | ZeLebo |
 | `0044` bcrypt-ecb-zero-iv | AES decryption in ECB mode, and AES key unwrap with it, crashed the program with a division by zero. | Astroneer (dedicated servers, highball#912) | general | not sent | Highball |
 | `0045` winegstreamer-sysmem-video-switch | Unreal Engine videos stayed black because the decoder handed frames over as NV12 textures the Mac renderers can't make. | Drunken Goddess Reflux (highball#903) | macOS (per game: `HB_MF_SYSMEM_VIDEO=1`) | not sent | LouisLu-Dar1ing (found it) and Highball |
 
