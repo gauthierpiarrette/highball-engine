@@ -1,0 +1,109 @@
+server: read a connecting TCP socket's own address again while its cached port is still 0.
+
+wineserver performs every Winsock connect() itself (IOCTL_AFD_WINE_CONNECT) and reads the
+socket's own address once, with getsockname() right after connect() returns. getsockname(),
+GetTcpTable and GetExtendedTcpTable all answer from that cached address. On macOS with a
+network content filter, getsockname() after a nonblocking connect() that returned EINPROGRESS
+can report port 0 until the handshake completes (WineHQ bug 60704, where CodeWeavers
+reproduced it on the macOS 27.4 beta with LuLu enabled and not without it, and a report says
+Microsoft Defender does the same). The cached port then stays 0 for the whole connection.
+Steam looks up its steamwebhelper connection in the TCP table by port, finds no match and
+refuses its own web UI with "Unexpected Transport Error" 0x3008 (gauthierpiarrette/highball#953).
+
+This covers the Wine 11 (CrossOver 26.3) line. While the cached port is 0 and the socket is a
+connecting or connected stream socket, the address is read again when the poll loop sees the
+connection complete, and at the two places that hand the address out, IOCTL_AFD_GETSOCKNAME
+and the TCP table enumeration. A connect() that completes at once and one still in progress
+are both covered, since those two handlers read again on their own. Whether a table request
+can come before the connection's poll event is not measured, and the enumeration reads again
+so the order does not matter. A new address is taken only if it has the same family and a
+port. When getsockname() already reports the port after connect() nothing changes.
+
+Test: tests/tcp-local-port/localport.c (IPv4 and IPv6 loopback, 20 nonblocking connects each,
+getsockname and the GetExtendedTcpTable row compared with the port the listener saw). Not
+measured with a filter here, the maintainers' Mac runs none. yusuf.aziz20, who reported 60704,
+made Steam's window open with a connect() interposer in CrossOver 26.3's wineserver that binds
+before connect, the same cause from the other side, and randyren278's highball#972 does that
+for the Wine 10 line.
+
+Upstream: not sent.
+
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -1403,6 +1403,32 @@
+     }
+ 
+     post_sock_messages( sock );
++}
++
++/* IOCTL_AFD_WINE_CONNECT reads the socket's own address once, right after connect() returns. With
++ * a network content filter on macOS (LuLu, and by one report Microsoft Defender, WineHQ bug 60704)
++ * that getsockname() can report port 0 until the handshake completes, so getsockname() and the TCP
++ * table would give port 0 for the whole connection, and Steam then refuses its own web helper
++ * (0x3008). Read the address again while the cached port is still 0. */
++static void refresh_unset_local_port( struct sock *sock, int unix_fd )
++{
++    union unix_sockaddr unix_addr;
++    union win_sockaddr win_addr;
++    socklen_t unix_len = sizeof(unix_addr);
++    int win_len;
++
++    if (unix_fd == -1 || sock->type != WS_SOCK_STREAM || !sock->bound) return;
++    if (sock->state != SOCK_CONNECTING && sock->state != SOCK_CONNECTED) return;
++    if (sock->addr.addr.sa_family == WS_AF_INET) { if (sock->addr.in.sin_port) return; }
++    else if (sock->addr.addr.sa_family == WS_AF_INET6) { if (sock->addr.in6.sin6_port) return; }
++    else return;
++
++    if (getsockname( unix_fd, &unix_addr.addr, &unix_len ) < 0) return;
++    if ((win_len = sockaddr_from_unix( &unix_addr, &win_addr.addr, sizeof(win_addr) )) <= 0) return;
++    if (win_addr.addr.sa_family != sock->addr.addr.sa_family) return;
++    if (win_addr.addr.sa_family == WS_AF_INET ? !win_addr.in.sin_port : !win_addr.in6.sin6_port) return;
++    sock->addr = win_addr;
++    sock->addr_len = win_len;
+ }
+ 
+ static void sock_poll_event( struct fd *fd, int event )
+@@ -1437,6 +1463,7 @@
+             sock->state = SOCK_CONNECTED;
+             sock->connect_time = current_time;
+             sock->errors[AFD_POLL_BIT_CONNECT_ERR] = 0;
++            refresh_unset_local_port( sock, get_unix_fd( fd ) );
+         }
+         break;
+ 
+@@ -3163,6 +3190,8 @@
+             return;
+         }
+ 
++        refresh_unset_local_port( sock, unix_fd );
++
+         if (get_reply_max_size() < sock->addr_len)
+         {
+             set_error( STATUS_BUFFER_TOO_SMALL );
+@@ -4308,13 +4337,15 @@
+     struct enum_tcp_connection_info *info = user;
+     MIB_TCP_STATE socket_state;
+     union tcp_connection *conn;
++    int unix_fd;
+ 
+     assert( obj->ops == &sock_ops );
+ 
+     if (sock->type != WS_SOCK_STREAM || !(sock->family == WS_AF_INET || sock->family == WS_AF_INET6))
+         return 0;
+ 
+-    socket_state = get_tcp_socket_state( get_unix_fd(sock->fd) );
++    unix_fd = get_unix_fd( sock->fd );
++    socket_state = get_tcp_socket_state( unix_fd );
+     if (info->state_filter && socket_state != info->state_filter)
+         return 0;
+ 
+@@ -4328,6 +4359,9 @@
+     conn = info->conn++;
+     memset( conn, 0, sizeof(*conn) );
+ 
++    /* in case the table is read before the connection's poll event has run */
++    refresh_unset_local_port( sock, unix_fd );
++
+     conn->common.family = sock->family;
+     conn->common.state = socket_state;
+     conn->common.owner = process->id;

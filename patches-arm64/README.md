@@ -51,7 +51,7 @@ Kinds are explained in the [top-level README](../README.md#patches-at-a-glance).
 | `0064` gdi32-d3dkmt-set-process-scheduling-priority-class | Steam's client service ended on an unimplemented import, Steam's main loop stalled and the game froze when its overlay opened. | the Steam overlay | general | the Intel line's 0030 |
 | `0065` ntdll-server-msync-on-the-arm64-line | The arm64 line had no msync, so a bottle's msync setting did nothing and every wait went to wineserver; Forza Horizon 6 showed Low Streaming Bandwidth above 200 km/h. | every arm64 bottle in practice (msync is Highball's default sync; WINEMSYNC=1) | macOS | CrossOver 26.3.0's msync (Marc-Aurel Zent, LGPL-2.1 or later, the tarball in `inputs.json`), ported to inproc sync; server protocol 963 |
 | `0066` winemac-macdrv-functions-for-dxmt | winemac.so did not export `macdrv_functions`, so DXMT could not create its Metal view and every swapchain failed. | DXMT on this line | Highball | the table CrossOver's tree exports, written for 11.18; not for WineHQ |
-| `0067` server-tcp-table-state-change | wineserver ended on an assertion when a TCP socket changed state during a connection table query, taking the whole prefix with it. | programs that read the TCP table while connecting (Steam at start) | general | not sent |
+| `0067` server-tcp-table-state-change | wineserver ended on an assertion when a TCP socket changed state during a connection table query, taking the whole prefix with it. | programs that read the TCP table while connecting (Steam at start) | general | not sent; the Intel line's 0047 |
 
 ## Details
 
