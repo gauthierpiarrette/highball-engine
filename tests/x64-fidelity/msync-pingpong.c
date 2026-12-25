@@ -50,13 +50,15 @@ static DWORD WINAPI abandon(void *arg)
 /* WaitAll on a set holding an abandoned mutex, in its own thread so that a wait which never returns is a FAIL
  * here instead of a hung test. Windows answers WAIT_ABANDONED_0 + an index below the count at once. */
 static HANDLE waitall_set[2];
-static volatile DWORD waitall_result;
+static volatile DWORD waitall_result, waitall_timeout;
+static volatile LONG waitall_released;
 
 static DWORD WINAPI waitall_abandoned(void *arg)
 {
-    DWORD r = WaitForMultipleObjects(2, waitall_set, TRUE, 1000);
+    DWORD r = WaitForMultipleObjects(2, waitall_set, TRUE, waitall_timeout);
     waitall_result = r;
-    if (r >= WAIT_ABANDONED_0 && r < WAIT_ABANDONED_0 + 2) ReleaseMutex(abandon_mtx);
+    /* the WaitAll owns the mutex now, so this thread can release it */
+    if (r >= WAIT_ABANDONED_0 && r < WAIT_ABANDONED_0 + 2) waitall_released = ReleaseMutex(abandon_mtx) ? 1 : 0;
     return 0;
 }
 
@@ -133,6 +135,8 @@ int main(void)
         waitall_set[second] = abandon_mtx;
         waitall_set[!second] = set_ev;
         waitall_result = WAIT_FAILED;
+        waitall_timeout = 1000;
+        waitall_released = -1;
         th = CreateThread(NULL, 0, waitall_abandoned, NULL, 0, NULL);
         fid_check(WaitForSingleObject(th, TIMEOUT) == WAIT_OBJECT_0,
                   second ? "abandon.waitall.second.returns" : "abandon.waitall.first.returns",
@@ -140,8 +144,34 @@ int main(void)
         fid_check(waitall_result >= WAIT_ABANDONED_0 && waitall_result < WAIT_ABANDONED_0 + 2,
                   second ? "abandon.waitall.second.abandoned" : "abandon.waitall.first.abandoned",
                   "WaitAll answered %#lx, not WAIT_ABANDONED_0 or WAIT_ABANDONED_0 + 1", (unsigned long)waitall_result);
+        fid_check(waitall_released == 1, second ? "abandon.waitall.second.owned" : "abandon.waitall.first.owned",
+                  "the thread whose WaitAll answered WAIT_ABANDONED could not release the mutex (%ld)", (long)waitall_released);
         CloseHandle(th);
         CloseHandle(set_ev);
+    }
+
+    /* An abandoned mutex with an event nobody sets: the WaitAll times out and takes nothing, so the mutex is still
+     * abandoned afterwards. */
+    {
+        HANDLE unset_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+        th = CreateThread(NULL, 0, abandon, NULL, 0, NULL);
+        WaitForSingleObject(th, TIMEOUT);
+        CloseHandle(th);
+        waitall_set[0] = abandon_mtx;
+        waitall_set[1] = unset_ev;
+        waitall_result = WAIT_FAILED;
+        waitall_timeout = 200;
+        th = CreateThread(NULL, 0, waitall_abandoned, NULL, 0, NULL);
+        fid_check(WaitForSingleObject(th, TIMEOUT) == WAIT_OBJECT_0, "abandon.waitall.unset.returns",
+                  "WaitAll on an abandoned mutex and an unset event did not return, not even at its 200 ms timeout");
+        fid_check(waitall_result == WAIT_TIMEOUT, "abandon.waitall.unset.timeout",
+                  "WaitAll answered %#lx, not WAIT_TIMEOUT", (unsigned long)waitall_result);
+        fid_check(WaitForSingleObject(abandon_mtx, 0) == WAIT_ABANDONED_0, "abandon.waitall.unset.untouched",
+                  "the mutex was not abandoned any more after a WaitAll that timed out");
+        ReleaseMutex(abandon_mtx);
+        CloseHandle(th);
+        CloseHandle(unset_ev);
     }
 
     return fid_summary();
