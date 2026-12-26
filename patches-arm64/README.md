@@ -55,6 +55,7 @@ Kinds are explained in the [top-level README](../README.md#patches-at-a-glance).
 | `0066` winemac-macdrv-functions-for-dxmt | winemac.so did not export `macdrv_functions`, so DXMT could not create its Metal view and every swapchain failed. | DXMT on this line | Highball | the table CrossOver's tree exports, written for 11.18; not for WineHQ |
 | `0067` server-tcp-table-state-change | wineserver ended on an assertion when a TCP socket changed state during a connection table query, taking the whole prefix with it. | programs that read the TCP table while connecting (Steam at start) | general | not sent; the Intel line's 0047 |
 | `0068` winemac-macdrv-functions-for-d3dmetal | Apple's D3DMetal reads CrossOver's full 24-entry `macdrv_functions` table; with only `0066`'s 10 entries a window swapchain on D3DMetal jumped to address 0. | D3DMetal (GPTK 4.0b4) on this line, under FEX | Highball | the rest of CrossOver's table, written for 11.18; not for WineHQ |
+| `0069` ntdll-arm64ec-suspend-resumes-host-code | A thread suspended while a PE module had it in macOS code (D3DMetal calling Metal) was resumed in the emulator at that address, which ended in a page fault on execute in the dyld shared cache; Forza Horizon 6 on D3DMetal crashed this way at world load. | ARM64EC PE modules that call host code directly (D3DMetal), with a program that suspends threads | macOS | not sent |
 | `0070` msync-unregister-early-return | The wineserver could grow until memory ran out, flooding the log with msync warnings, because waits that returned early left their registration behind. | My Summer Car on the Intel line (highball#224), any program that waits on several objects in a loop | general | not sent; the Intel line's 0014 |
 | `0071` msync-waitall-abandoned-mutex | WaitAll on a set holding an abandoned mutex spun on one core forever and ignored its timeout. | any program that waits on all of several objects, one of them a mutex whose owner exited | general | not sent; the Intel line's 0055 |
 
@@ -555,6 +556,34 @@ The engine does not ship D3DMetal, and the patch does not need it: Apple's files
   (`0xBAD00004`) in the game tried; D3DMetal's own upscaler support was not looked at further. The
   script does not install `nvapi64.dll` or set `D3DM_ENABLE_METALFX=1` with `nvapi64,nvngx=n,b`, which Highball's own
   D3DMetal DLSS path does; whether that is the reason was not tested.
+
+### Suspending a thread in host code (0069)
+
+D3DMetal's ARM64EC code calls Metal itself, so a thread can be inside macOS code (for example waiting in the kernel
+while Metal compiles a pipeline) with no syscall frame and with a pc outside the ARM64EC code map. When another thread
+suspends it, `usr1_handler` saves that pc and, on resume, `restore_context` treats every pc outside the map as x64
+code and resumes the thread in the emulator. The emulator then runs macOS code as x86-64: "page fault on execute
+access" at an address in the dyld shared cache (`kevent_id+8` in Forza Horizon 6's minidump, under
+`_dispatch_sync_f_slow` in `MTLCompilerScheduler::buildRequest`). `0069` resumes such a thread natively when it was not
+in the emulator (`InSimulation` 0) and its pc did not change while it was suspended. A context written back with the
+same Rip went through the x64 view, where `context_x64_to_arm` drops X13, X14, X23, X24, X28 and V16-V31 and
+round-trips `Cpsr`, `Fpcr` and `Fpsr` through EFlags and MXCSR, so the thread keeps its own values of those; a context
+with a new pc is restored as before.
+
+Tested on an M5 Max, macOS 27.3, 2026-12-26, with `ntdll.so` and `winemac.so` built from the pinned Wine 11.18 source
+with all 48 `patches-arm64/` patches applied in order (dropped into a copy of `arm64-kk-wine11.18-r5` with D3DMetal
+4.0b4 installed by `renderers-arm64/d3dmetal-gptk/install-into-engine.sh`, reduced configure line, not CI's):
+
+- `tests/arm64ec-suspend/suspend-in-host-code.c` (x86-64), 10 s runs: with the stock `arm64-kk-wine11.18-r5` `ntdll.so`
+  (before `0069`) the run ended immediately in "Unhandled page fault on execute access to `000000019547C7B0`". With
+  `0069`, two plain 10 s runs finished cleanly (809 frames / 6,258 suspensions, 6,247 with rip outside any module;
+  1,184 frames / 6,480 suspensions, 6,471 outside any module; 0 faults).
+- The same test with `set` (Get, then Set of the unchanged `CONTEXT_FULL`), 10 s runs: without the kept registers
+  (measured 2026-12-26 on 11.23) the process died after the first few sets. With this version on 11.18, two 10 s `set`
+  runs finished cleanly (1,808 frames / 5,782 suspensions, 5,776 outside any module, 5,782 contexts set; 1,182 frames /
+  6,288 suspensions, 6,276 outside any module, 6,288 contexts set; 0 faults).
+- Earlier on 11.23 (`arm64-kk-wine11.23-r1` with D3DMetal, macOS 27.2, 2026-12-14): Forza Horizon 6 on D3DMetal
+  crashed (FHE21) at world load twice in the same place before `0069`; with it, the game loads and plays.
 
 ### msync fixes from the Intel line (0070, 0071)
 
