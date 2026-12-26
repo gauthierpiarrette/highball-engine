@@ -570,6 +570,10 @@ same Rip went through the x64 view, where `context_x64_to_arm` drops X13, X14, X
 round-trips `Cpsr`, `Fpcr` and `Fpsr` through EFlags and MXCSR, so the thread keeps its own values of those; a context
 with a new pc is restored as before.
 
+A thread suspended in ARM64EC code that host code called back (a block run by `dispatch_sync`, for example) still takes
+the old path. A set with an unchanged pc then leaves X23 and X24 zeroed and the marker in X28, which the host frames
+below it see once the ARM64EC code returns. That was already the case before `0069`.
+
 Tested on an M5 Max, macOS 27.3, 2026-12-26, with `ntdll.so` and `winemac.so` built from the pinned Wine 11.18 source
 with all 48 `patches-arm64/` patches applied in order (dropped into a copy of `arm64-kk-wine11.18-r5` with D3DMetal
 4.0b4 installed by `renderers-arm64/d3dmetal-gptk/install-into-engine.sh`, reduced configure line, not CI's):
@@ -582,8 +586,10 @@ with all 48 `patches-arm64/` patches applied in order (dropped into a copy of `a
   (measured 2026-12-26 on 11.23) the process died after the first few sets. With this version on 11.18, two 10 s `set`
   runs finished cleanly (1,808 frames / 5,782 suspensions, 5,776 outside any module, 5,782 contexts set; 1,182 frames /
   6,288 suspensions, 6,276 outside any module, 6,288 contexts set; 0 faults).
-- Earlier on 11.23 (`arm64-kk-wine11.23-r1` with D3DMetal, macOS 27.2, 2026-12-14): Forza Horizon 6 on D3DMetal
-  crashed (FHE21) at world load twice in the same place before `0069`; with it, the game loads and plays.
+- Earlier on 11.23 (`arm64-kk-wine11.23-r1` with D3DMetal, macOS 27.2, 2026-12-14), with the first version of `0069`,
+  which did not yet keep X13, X14, X23, X24, X28, V16-V31, `Cpsr`, `Fpcr` and `Fpsr`: Forza Horizon 6 on D3DMetal
+  crashed (FHE21) at world load twice in the same place before `0069`, and with that first version the game loaded and
+  played. This version has not been run with the game.
 
 ### msync fixes from the Intel line (0070, 0071)
 
