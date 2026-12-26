@@ -1,0 +1,96 @@
+ntdll: resume an ARM64EC thread suspended in host code where it was
+
+A PE module can call macOS code directly: Apple's D3DMetal (Game Porting
+Toolkit 4.0b4, ARM64X build) calls Metal from its ARM64EC code, and Metal
+blocks in the kernel while it compiles a pipeline. When another thread
+suspends such a thread (SuspendThread, as a game's hang watchdog does),
+usr1_handler finds a pc that is neither in a syscall nor ARM64EC code,
+saves it and, on resume, restore_context takes it for x64 code and sends
+it to the emulator. The emulator then runs libsystem_kernel as x86-64
+and the process ends with "page fault on execute access" at an address
+in the dyld shared cache (kevent_id+8 in the crash this was found with).
+
+Now, when the thread is not in the emulator (ChpeV2CpuAreaInfo
+InSimulation is 0) and its pc is not ARM64EC code, the handler notes that
+pc, and if it is unchanged after the wait, resumes the thread natively at
+it. A suspender that sets the context back without moving Rip sends it
+through the x64 view, which loses X13, X14, X23, X24, X28 and V16-V31
+(context_x64_to_arm) and round-trips Cpsr, Fpcr and Fpsr through EFlags
+and MXCSR: the thread keeps its own. A context with a new pc is restored
+as before.
+
+Upstream: not sent.
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 4ce00575..eb84ef06 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -446,11 +446,12 @@ static void save_context( CONTEXT *context, const ucontext_t *sigcontext )
+  *
+  * Build a sigcontext from the register values.
+  */
+-static void restore_context( struct thread_data *data, const CONTEXT *context, ucontext_t *sigcontext )
++static void restore_context_ex( struct thread_data *data, const CONTEXT *context, ucontext_t *sigcontext,
++                                BOOL host_code )
+ {
+     DWORD i;
+ 
+-    if (is_emulated_code( context->Pc ))
++    if (!host_code && is_emulated_code( context->Pc ))
+     {
+         CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
+ 
+@@ -474,6 +475,11 @@ static void restore_context( struct thread_data *data, const CONTEXT *context, u
+     restore_fpu( context, sigcontext );
+ }
+ 
++static void restore_context( struct thread_data *data, const CONTEXT *context, ucontext_t *sigcontext )
++{
++    restore_context_ex( data, context, sigcontext, FALSE );
++}
++
+ 
+ /***********************************************************************
+  *           signal_set_full_context
+@@ -1708,12 +1714,40 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     }
+     else
+     {
++        /* Highball: an ARM64EC thread outside the emulator whose pc is neither ARM64EC code nor in a syscall runs
++         * host code that a PE module called directly (D3DMetal calls Metal this way). Resume it where it was:
++         * restore_context would take the pc for x64 code and send it to the emulator. Only when the suspender
++         * left the pc alone; a new pc set while suspended is restored as before. */
++        ULONG_PTR host_pc = 0;
++        DWORD host_fpcr = 0, host_fpsr = 0;
++        ARM64_NT_NEON128 host_v[16];
++
+         save_context( &context, sigcontext );
++        host_fpcr = context.Fpcr;
++        host_fpsr = context.Fpsr;
++        memcpy( host_v, &context.V[16], sizeof(host_v) );
++        if (is_arm64ec() && chpe && !chpe->InSimulation && is_emulated_code( context.Pc )) host_pc = context.Pc;
+         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+         x64_debug_to_context( data, &context );
+         wait_suspend( &context );
+         x64_debug_from_context( data, &context );
+-        restore_context( data, &context, sigcontext );
++        if (host_pc && context.Pc == host_pc)
++        {
++            /* A context set through the x64 view, even an unchanged one, comes back without the registers x64 code
++             * has no use for (context_x64_to_arm), and with Cpsr/Fpcr/Fpsr round-tripped through EFlags/MXCSR:
++             * host code goes on with its own. */
++            static const int host_regs[] = { 13, 14, 23, 24, 28 };
++            unsigned int i;
++
++            for (i = 0; i < ARRAY_SIZE(host_regs); i++)
++                context.X[host_regs[i]] = REGn_sig( host_regs[i], sigcontext );
++            context.Cpsr = PSTATE_sig( sigcontext );
++            context.Fpcr = host_fpcr;
++            context.Fpsr = host_fpsr;
++            memcpy( &context.V[16], host_v, sizeof(host_v) );
++            restore_context_ex( data, &context, sigcontext, TRUE );
++        }
++        else restore_context( data, &context, sigcontext );
+     }
+ }
+ 
