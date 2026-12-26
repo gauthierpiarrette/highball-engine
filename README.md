@@ -15,13 +15,13 @@ Simulator 2024), and to nothing else.
 
 ## Patches at a glance
 
-162 patches across six folders. Each folder's README starts with a table, one line per
+165 patches across six folders. Each folder's README starts with a table, one line per
 patch: what it fixes, the game or program that needed it, what kind of change it is, and where it
 stands upstream. The paragraphs under each table give the details and the measurements.
 
 | Folder | Patches | On top of | Engine line |
 |---|---|---|---|
-| [`patches/`](patches/) | 41 | CodeWeavers' CrossOver 26.3 Wine source | Intel (Wine 11, `x64-crossover26.3-r*`) |
+| [`patches/`](patches/) | 44 | CodeWeavers' CrossOver 26.3 Wine source | Intel (Wine 11, `x64-crossover26.3-r*`) |
 | [`x87sidecar/patches/`](x87sidecar/patches/) | 1 | x87sidecar at `052944f` | Intel (Wine 11 on Rosetta) |
 | [`patches-arm64/`](patches-arm64/) | 46 | WineHQ Wine 11.18 | arm64 |
 | [`fex/patches/`](fex/patches/) | 35 | FEX 2610 | arm64 |
@@ -77,7 +77,9 @@ recipe sets it), "off-switch: VAR" that it is on unless the variable turns it of
   `patches/0017` (upstream Wine) and `0024` (from Proton), Proton for `patches/0010`, the MacPorts
   game-porting-toolkit port for `0003` in both Wine series,
   Michael Liendo for the start of `renderers-arm64/dxvk/0003` and the Microsoft Flight Simulator
-  2024 teardown (highball-db#6), and Mesa's AGX driver for the layout in `moltenvk-arm64` 0010.
+  2024 teardown (highball-db#6), Mesa's AGX driver for the layout in `moltenvk-arm64` 0010,
+  Etaash Mathamsetty and the other dw-proton contributors for `patches/0049` and `0050`, and
+  stoicswe's Endfield_FineWine for porting them to CrossOver 26.3 and for `0051`.
 
 ## Licensing
 
