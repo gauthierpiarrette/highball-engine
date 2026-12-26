@@ -1,0 +1,40 @@
+msync: a WaitAll on a set holding an abandoned mutex no longer spins.
+
+msync_wait_multiple()'s WaitAll path first waits on each object in turn. For a mutex it looped
+while `mutex->tid` was nonzero, but an abandoned mutex has tid ~0, and msync_wait_single() turns
+~0 into the caller's own tid and answers STATUS_PENDING at once, before any timeout check. So
+WaitForMultipleObjects(..., TRUE, timeout) on a set with an abandoned mutex spun on one core
+forever and ignored its timeout. The check and grab steps after that loop already treat ~0 as
+free (and the grab step reports STATUS_ABANDONED for it), only this first loop did not. Windows
+and Wine's server sync answer WAIT_ABANDONED_0 at once.
+
+Reproduced 2026-12-25 on an M1 Pro, macOS 27.0, x64-crossover26.3-r35: a thread takes a mutex
+and exits, then WaitForMultipleObjects(2, {mutex, signaled event}, TRUE, 2000). With
+WINEMSYNC=0 it returns 0x80 in under 1 ms for either order. With WINEMSYNC=1 it never returns,
+the program at 96% CPU and the wineserver idle. tests/x64-fidelity/msync-pingpong.c checks it
+(abandon.waitall.*), in a helper thread so a spinning engine reports FAIL instead of hanging.
+With this patch the CI build engine-wine-11.0-20261225T184607Z-msync-waitall (same Mac) passes
+msync-pingpong 21/21 with WINEMSYNC=1 and with WINEMSYNC=0.
+
+The same loop is in patches-arm64's copy of msync (0065).
+Upstream: msync is CrossOver's (and Sikarugir's) implementation, not WineHQ's.
+
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -989,11 +989,15 @@ tryagain:
+                 if (((struct mutex *)objs_shm[i])->msync_type == MSYNC_MUTEX)
+                 {
+                     struct mutex *mutex = (struct mutex *)objs_shm[i];
++                    int tid;
+ 
+                     if (mutex->tid == current_tid)
+                         continue;
+ 
+-                    while (__atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST ))
++                    /* An abandoned mutex (~0) is free to take, as the check and grab steps below
++                     * treat it. Waiting on it spun forever, since msync_wait_single() answers
++                     * STATUS_PENDING at once for ~0, before any timeout check. */
++                    while ((tid = __atomic_load_n( &mutex->tid, __ATOMIC_SEQ_CST )) && tid != ~0)
+                     {
+                         status = do_single_wait( objs[i], objs_shm[i], alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
+                         if (status != STATUS_PENDING)
