@@ -1,0 +1,79 @@
+msync: a multi-object wait that returns early takes its registration back (the Intel line's 0014).
+
+The arm64 line's msync (0065) is CrossOver 26.3.0's code as published, and the Intel line fixed
+two leaks in it in September (patches/0014, highball#224). msync_wait_multiple() registers the
+thread with the wineserver's msync thread for every object, then spins until the server has
+answered. If an object becomes available during the spin, it returned STATUS_PENDING after
+lowering the waiter counts, without telling the server, and the server kept the thread on each
+object's list. On the server side, a registration that met a signaled object at index i
+unregistered objects 0..i-1 only when i > 1. An object that is rarely signaled (a quit event)
+then grows by one list node per lost race. After 524288 nodes the pool printed
+"msync: warn: node memory pool exhausted" on every allocation and fell back to malloc, and the
+wineserver grew until the Mac ran out of memory (My Summer Car, over long sessions).
+
+- client: the early return goes through server_remove_wait() like every other exit, which also
+  lowers the alert object's count that the old loop left raised.
+- server: unregister objects 0..i-1 whenever i > 0.
+- server: the pool warning prints once.
+
+The hunks are 0014's, at the same lines, since 0065's msync.c and server/msync.c are byte
+identical to the CrossOver source 0014 was written against. Reproducer: msyncleak.exe (a worker
+sets an auto-reset event in a loop while the main thread waits on {quit, work}).
+Upstream: msync is CrossOver's (and Sikarugir's) implementation, not WineHQ's.
+
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index ae46bf3..55cd25c 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -377,15 +377,14 @@ static NTSTATUS msync_wait_multiple( const int *objs, void **objs_shm, int alert
+     {
+         if (check_shm_contention( objs_shm, alert_obj_shm, count, tid ))
+         {
+-            int i;
+-            for (i = 0; i < count; i++)
+-            {
+-                struct event *obj = (struct event *)objs_shm[i];
+-
+-                int refs = __atomic_sub_fetch( &obj->multiple_waiters, 1, __ATOMIC_SEQ_CST);
+-                if (refs < 0)
+-                    __atomic_store_n( &obj->multiple_waiters, 0, __ATOMIC_SEQ_CST);
+-            }
++            /* The server still gets the registration sent above and, if nothing it waits
++             * for is signaled by then, keeps this thread on every object's list. Nothing
++             * took it off again, so each lost race leaked list nodes in the wineserver
++             * without bound (pool exhausted, then malloc per wait, gigabytes after hours
++             * of a game that waits on several objects in a hot loop). Unregister like
++             * every other exit does; this also drops the alert object's waiter count,
++             * which the loop here used to leave raised. */
++            server_remove_wait( msgh_id, objs, objs_shm, alert_obj, alert_obj_shm, count );
+             return STATUS_PENDING;
+         }
+     }
+diff --git a/server/msync.c b/server/msync.c
+index eecf9b3..01cbb39 100644
+--- a/server/msync.c
++++ b/server/msync.c
+@@ -177,7 +177,13 @@ static inline struct tid_node *pool_alloc(void)
+ {
+     if (pool->count == 0)
+     {
+-        fprintf( stderr, "msync: warn: node memory pool exhausted\n" );
++        static int warned;
++        /* Once: it used to print on every allocation past the pool, millions of lines. */
++        if (!warned)
++        {
++            warned = 1;
++            fprintf( stderr, "msync: warn: node memory pool exhausted\n" );
++        }
+         return malloc( sizeof(struct tid_node) );
+     }
+     return pool->free_nodes[--pool->count];
+@@ -508,7 +514,7 @@ static void *mach_message_pump( void *args )
+             val = __atomic_load_n( &obj->low, __ATOMIC_SEQ_CST );
+             if ((is_mutex && (val == 0 || val == ~0 || val == tid)) || (!is_mutex && val != 0))
+             {
+-                if (i > 1) unregister_wait( &receive_message, tid, i );
++                if (i > 0) unregister_wait( &receive_message, tid, i );  /* objects 0..i-1 were added above */
+                 wake_tid( tid );
+                 break;
+             }
