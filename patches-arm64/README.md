@@ -523,7 +523,9 @@ Apple's D3DMetal (Game Porting Toolkit 4.0b4, the ARM64X build in `redist/lib`) 
 execute at address 0 (a call through an entry the table does not have). `0068` fills the table: entry 0 is a no-op,
 entry 9 runs a block on the Cocoa main thread, entries 10-14 are the `Reg*A` calls done with `NtOpenKeyEx`,
 `NtCreateKey`, `NtQueryValueKey` and `NtSetValueKey`, entries 15-23 the user32 calls D3DMetal makes (monitors, window
-rects and styles, system metrics) through their `NtUser*` calls.
+rects and styles, system metrics) through their `NtUser*` calls. `RegCreateKeyExA` creates missing parents with
+`reg_create_key`, since `NtCreateKey` does not. `macdrv_functions_count` (24) is exported next to the table, so a
+script can tell it from `0066`'s ten entries under the same name.
 `get_win_data` now returns CrossOver's 120-byte struct; its first four fields are the ones DXMT reads and keep their
 places.
 
@@ -545,10 +547,13 @@ The engine does not ship D3DMetal, and the patch does not need it: Apple's files
   symlinks to it. They must stay symlinks: as copies each is its own image with its own state, and `d3d12` then
   misses the Win32 table `dxgi` set up (a jump to 0), DLSS finds no device (`0xBAD00004`) and GPU fences time out.
 - The files go into the engine's `lib/wine`, not a `WINEDLLPATH` folder: Wine searches its own folders first, so its
-  own `d3d12` (vkd3d-proton) would load.
+  own `d3d12` (Wine's, on vkd3d) would load. `WINEDLLPATH_PREPEND` comes before both: a bottle on Highball's vkd3d
+  or DXVK renderer still loads vkd3d-proton or DXVK from that overlay, not D3DMetal.
 - An x86-64 process on ARM64EC Wine finds a builtin DLL only through a `system32` placeholder, so the script copies
   `nvngx.dll` (D3DMetal's DLSS-on-MetalFX) into a prefix when given one. DLSS still reports itself unavailable
-  (`0xBAD00004`) in the game tried; D3DMetal's own upscaler support was not looked at further.
+  (`0xBAD00004`) in the game tried; D3DMetal's own upscaler support was not looked at further. The
+  script does not install `nvapi64.dll` or set `D3DM_ENABLE_METALFX=1` with `nvapi64,nvngx=n,b`, which Highball's own
+  D3DMetal DLSS path does; whether that is the reason was not tested.
 
 ### msync fixes from the Intel line (0070, 0071)
 

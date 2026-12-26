@@ -17,14 +17,17 @@ struct (DXMT reads only its first four fields, which keep their places):
    RegCreateKeyExA, RegCloseKey: through NtOpenKeyEx, NtCreateKey,
    NtQueryValueKey and NtSetValueKey, with the predefined roots mapped to
    \Registry\Machine, \Registry\User, \Registry\Machine\Software\Classes and
-   the current user's key;
+   the current user's key; a key whose parents are missing is made with
+   reg_create_key, which walks the path;
  - entries 15-23, EnumDisplayMonitors, GetMonitorInfoA, AdjustWindowRectEx,
    GetWindowLongPtrW, GetWindowRect, MoveWindow, SetWindowPos,
    GetSystemMetrics, SetWindowLongPtrW: the NtUser calls behind them, as
    CrossOver's table does.
 
 The layout is checked with C_ASSERTs (struct 120 bytes, table 192 bytes).
-Nothing in Wine itself calls the table.
+Nothing in Wine itself calls the table. macdrv_functions_count (24) is
+exported next to it, because 0066 exports the ten-entry table under the same
+name.
 
 Upstream: not sent.
 
@@ -49,7 +52,7 @@ diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
 index c868519..7fd5ebe 100644
 --- a/dlls/winemac.drv/macdrv_cocoa.h
 +++ b/dlls/winemac.drv/macdrv_cocoa.h
-@@ -536,6 +536,7 @@ extern void macdrv_order_cocoa_window(WineWindow *window, WineWindow *prev,
+@@ -536,6 +536,7 @@ extern void macdrv_release_metal_device(id_MTLDevice device);
  extern WineMetalView *macdrv_view_create_metal_view(WineContentView *view, id_MTLDevice device);
  extern CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view);
  extern WineContentView *macdrv_get_window_content_view(WineWindow *window);
@@ -58,7 +61,7 @@ index c868519..7fd5ebe 100644
  extern id_WineMetalSwapChain macdrv_create_view_swapchain(WineContentView *view);
  extern id_WineMetalSwapChain macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds, CGRect frame);
 diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
-index 6dbf733..96ad72a 100644
+index 6dbf733..2ed9a69 100644
 --- a/dlls/winemac.drv/window.c
 +++ b/dlls/winemac.drv/window.c
 @@ -36,6 +36,7 @@
@@ -138,7 +141,7 @@ index 6dbf733..96ad72a 100644
      {
          release_win_data(data);
          return NULL;
-@@ -2301,27 +2327,270 @@ static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
+@@ -2301,27 +2327,275 @@ static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
      ret->hwnd = data->hwnd;
      ret->cocoa_window = data->cocoa_window;
      /* This Wine has a client view only while a GL or Vulkan surface presents into the
@@ -219,6 +222,11 @@ index 6dbf733..96ad72a 100644
 +    if (!access) access = create ? KEY_ALL_ACCESS : KEY_READ;
 +    if (create) status = NtCreateKey(&key, access, &attr, 0, NULL, 0, &disp);
 +    else status = NtOpenKeyEx(&key, access, &attr, 0);
++    if (create && status == STATUS_OBJECT_NAME_NOT_FOUND)
++    {
++        /* NtCreateKey makes no missing parents; reg_create_key walks the path. */
++        if ((key = reg_create_key(root, nameW, str.Length, 0, &disp))) status = STATUS_SUCCESS;
++    }
 +    if (close) NtClose(root);
 +    if (status) return RtlNtStatusToDosError(status);
 +    *ret = key;
@@ -415,7 +423,7 @@ index 6dbf733..96ad72a 100644
      WineWindow *(*macdrv_get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
      id_MTLDevice (*macdrv_create_metal_device)(void);
      void (*macdrv_release_metal_device)(id_MTLDevice d);
-@@ -2329,18 +2598,48 @@ struct macdrv_functions_t
+@@ -2329,18 +2603,53 @@ struct macdrv_functions_t
      CAMetalLayer *(*macdrv_view_get_metal_layer)(WineMetalView *v);
      void (*macdrv_view_release_metal_view)(WineMetalView *v);
      void (*on_main_thread)(void *block);
@@ -469,3 +477,8 @@ index 6dbf733..96ad72a 100644
 +    d3dmetal_GetSystemMetrics,
 +    d3dmetal_SetWindowLongPtrW,
  };
++
++/* Tells this table from the ten entries of the engines before it, which export macdrv_functions too
++ * (renderers-arm64/d3dmetal-gptk/install-into-engine.sh looks for the symbol). */
++__attribute__((visibility("default"))) const unsigned int macdrv_functions_count =
++    sizeof(macdrv_functions) / sizeof(void *);
