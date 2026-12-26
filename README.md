@@ -15,7 +15,7 @@ Simulator 2024), and to nothing else.
 
 ## Patches at a glance
 
-165 patches across six folders. Each folder's README starts with a table, one line per
+166 patches across six folders. Each folder's README starts with a table, one line per
 patch: what it fixes, the game or program that needed it, what kind of change it is, and where it
 stands upstream. The paragraphs under each table give the details and the measurements.
 
@@ -23,7 +23,7 @@ stands upstream. The paragraphs under each table give the details and the measur
 |---|---|---|---|
 | [`patches/`](patches/) | 44 | CodeWeavers' CrossOver 26.3 Wine source | Intel (Wine 11, `x64-crossover26.3-r*`) |
 | [`x87sidecar/patches/`](x87sidecar/patches/) | 1 | x87sidecar at `052944f` | Intel (Wine 11 on Rosetta) |
-| [`patches-arm64/`](patches-arm64/) | 46 | WineHQ Wine 11.18 | arm64 |
+| [`patches-arm64/`](patches-arm64/) | 47 | WineHQ Wine 11.18 | arm64 |
 | [`fex/patches/`](fex/patches/) | 35 | FEX 2610 | arm64 |
 | [`moltenvk-arm64/`](moltenvk-arm64/) | 17 + 4 | MoltenVK 1.4.2 and the SPIRV-Cross it pins | arm64 |
 | [`renderers-arm64/`](renderers-arm64/) | 14 + 1 + 3 | vkd3d-proton 3.0.1, dxil-spirv and DXVK | arm64 |

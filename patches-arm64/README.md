@@ -529,7 +529,8 @@ script can tell it from `0066`'s ten entries under the same name.
 `get_win_data` now returns CrossOver's 120-byte struct; its first four fields are the ones DXMT reads and keep their
 places.
 
-Tested on an M5 Max, macOS 27.2, 2026-12-14, with `winemac.so` built from this change on the 11.23 port of the series
+Tested on an M5 Max, macOS 27.2, 2026-12-14, with `winemac.so` built from the first version of this change (before the
+`RegCreateKeyExA` parent key fallback and the `macdrv_functions_count` marker, which were read, not run) on the 11.23 port of the series
 (`arm64-kk-wine11.23-r1`); on 11.18 the patch applies after `0066` and its files compile, the full 11.18 build is CI's:
 
 - D3DMetal: `renderers-arm64/d3dmetal-gptk/install-into-engine.sh` into a copy of the `arm64-kk-wine11.23-r1` engine
