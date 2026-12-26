@@ -1,0 +1,484 @@
+winemac.drv: export CrossOver's full macdrv_functions table, so D3DMetal runs
+
+Apple's D3DMetal (Game Porting Toolkit 4.0b4, ARM64X build) looks up
+"macdrv_functions" in the process and expects CrossOver's table: 24 entries,
+192 bytes. 0066 exports the first 10, the part DXMT reads. Offscreen D3D12
+work runs with that, but a swapchain for a window ends in a page fault on
+execute at address 0, a call through an entry the table does not have.
+
+This fills the rest of the table and gives get_win_data CrossOver's 120-byte
+struct (DXMT reads only its first four fields, which keep their places):
+
+ - entry 0, macdrv_init_display_devices: does nothing (win32u keeps this
+   Wine's display cache up to date by itself);
+ - entry 9, on_main_thread: runs a block on the Cocoa main thread (new
+   macdrv_on_main_thread in cocoa_window.m);
+ - entries 10-14, RegQueryValueExA, RegSetValueExA, RegOpenKeyExA,
+   RegCreateKeyExA, RegCloseKey: through NtOpenKeyEx, NtCreateKey,
+   NtQueryValueKey and NtSetValueKey, with the predefined roots mapped to
+   \Registry\Machine, \Registry\User, \Registry\Machine\Software\Classes and
+   the current user's key; a key whose parents are missing is made with
+   reg_create_key, which walks the path;
+ - entries 15-23, EnumDisplayMonitors, GetMonitorInfoA, AdjustWindowRectEx,
+   GetWindowLongPtrW, GetWindowRect, MoveWindow, SetWindowPos,
+   GetSystemMetrics, SetWindowLongPtrW: the NtUser calls behind them, as
+   CrossOver's table does.
+
+The layout is checked with C_ASSERTs (struct 120 bytes, table 192 bytes).
+Nothing in Wine itself calls the table. macdrv_functions_count (24) is
+exported next to it, because 0066 exports the ten-entry table under the same
+name.
+
+Upstream: not sent.
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index b31e38c..fcf88e3 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -3691,6 +3691,12 @@ void macdrv_release_metal_device(id<MTLDevice> device)
+     return metalView;
+ }
+ 
++/* Highball: runs a block on the main thread, for D3DMetal (window.c, macdrv_functions) */
++void macdrv_on_main_thread(void *block)
++{
++    OnMainThread((dispatch_block_t)block);
++}
++
+ /* Highball: the window's content view, for DXMT (window.c, macdrv_functions) */
+ WineContentView *macdrv_get_window_content_view(WineWindow *window)
+ {
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index c868519..7fd5ebe 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -536,6 +536,7 @@ extern void macdrv_release_metal_device(id_MTLDevice device);
+ extern WineMetalView *macdrv_view_create_metal_view(WineContentView *view, id_MTLDevice device);
+ extern CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view);
+ extern WineContentView *macdrv_get_window_content_view(WineWindow *window);
++extern void macdrv_on_main_thread(void *block);
+ extern void macdrv_view_release_metal_view(WineMetalView *view);
+ extern id_WineMetalSwapChain macdrv_create_view_swapchain(WineContentView *view);
+ extern id_WineMetalSwapChain macdrv_create_offscreen_swapchain(void* hwnd, CGRect bounds, CGRect frame);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 6dbf733..2ed9a69 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -36,6 +36,7 @@
+ 
+ #include "macdrv.h"
+ #include "wine/server.h"
++#include "winreg.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
+ 
+@@ -2269,31 +2270,56 @@ void init_win_context(void)
+ 
+ 
+ /***********************************************************************
+- *              macdrv_functions (DXMT)
++ *              macdrv_functions (DXMT, D3DMetal)
+  *
+- * Highball: DXMT's winemetal.so looks up "macdrv_functions" to put a Metal
+- * view into a window. The table's layout is CrossOver's. Its get_win_data
+- * returns a struct that starts with the hwnd, the Cocoa window, the Cocoa
+- * view and the client Cocoa view; this Wine's macdrv_win_data is shaped
+- * differently, so the wrapper returns that shape and keeps the real data,
+- * with its lock held, for release_win_data.
++ * Highball: DXMT's winemetal.so and D3DMetal's unix side (libd3dshared.dylib,
++ * as d3d12.so/dxgi.so) look up "macdrv_functions" to put a Metal view into a
++ * window. The table's layout is CrossOver's (dlls/winemac.drv/d3dmetal.c, 24
++ * entries, 192 bytes). DXMT uses the first ten; D3DMetal calls all of them, so
++ * with ten entries it jumped to address 0.
++ *
++ * get_win_data returns CrossOver's 120-byte struct: hwnd, Cocoa window, Cocoa
++ * view, client Cocoa view (all DXMT reads), then the window rects and flags
++ * D3DMetal reads. The real data, with its lock held, is kept for
++ * release_win_data.
++ *
++ * CrossOver runs the Reg*A entries through PE callbacks; this tree has none,
++ * so they call the registry directly. The user32 entries are CrossOver's.
+  */
+-struct dxmt_win_data
++struct d3dmetal_win_data
+ {
+     HWND              hwnd;
+     WineWindow       *cocoa_window;
+     WineContentView  *cocoa_view;
+     WineContentView  *client_cocoa_view;
+-    struct macdrv_win_data *real;
++    RECT              window_rect;
++    RECT              whole_rect;
++    RECT              client_rect;
++    int               pixel_format;
++    COLORREF          color_key;
++    HANDLE            drag_event;
++    unsigned int      on_screen : 1;
++    unsigned int      shaped : 1;
++    unsigned int      layered : 1;
++    unsigned int      ulw_layered : 1;
++    unsigned int      per_pixel_alpha : 1;
++    unsigned int      minimized : 1;
++    void             *padding[2];   /* [0]: the real macdrv_win_data */
+ };
+ 
+-static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
++C_ASSERT(sizeof(struct d3dmetal_win_data) == 120);
++
++static void d3dmetal_init_display_devices(BOOL force)
++{
++}
++
++static struct d3dmetal_win_data *d3dmetal_get_win_data(HWND hwnd)
+ {
+     struct macdrv_win_data *data = get_win_data(hwnd);
+-    struct dxmt_win_data *ret;
++    struct d3dmetal_win_data *ret;
+ 
+     if (!data) return NULL;
+-    if (!(ret = malloc(sizeof(*ret))))
++    if (!(ret = calloc(1, sizeof(*ret))))
+     {
+         release_win_data(data);
+         return NULL;
+@@ -2301,27 +2327,275 @@ static struct dxmt_win_data *dxmt_get_win_data(HWND hwnd)
+     ret->hwnd = data->hwnd;
+     ret->cocoa_window = data->cocoa_window;
+     /* This Wine has a client view only while a GL or Vulkan surface presents into the
+-     * window; DXMT puts its Metal view into the window's content view otherwise. */
++     * window; the Metal view goes into the window's content view otherwise. */
+     ret->cocoa_view = data->client_view;
+     if (!ret->cocoa_view && data->cocoa_window)
+         ret->cocoa_view = macdrv_get_window_content_view(data->cocoa_window);
+     ret->client_cocoa_view = ret->cocoa_view;
+-    ret->real = data;
++    ret->window_rect = data->rects.window;
++    ret->whole_rect = data->rects.visible;
++    ret->client_rect = data->rects.client;
++    ret->color_key = CLR_INVALID;
++    ret->drag_event = data->drag_event;
++    ret->on_screen = data->on_screen;
++    ret->shaped = data->shaped;
++    ret->layered = data->layered;
++    ret->ulw_layered = data->ulw_layered;
++    ret->per_pixel_alpha = data->per_pixel_alpha;
++    ret->minimized = data->minimized;
++    ret->padding[0] = data;
+     return ret;
+ }
+ 
+-static void dxmt_release_win_data(struct dxmt_win_data *data)
++static void d3dmetal_release_win_data(struct d3dmetal_win_data *data)
+ {
+     if (!data) return;
+-    release_win_data(data->real);
++    release_win_data(data->padding[0]);
+     free(data);
+ }
+ 
++/* The table passes a BOOL; Wine 11.23 takes a bool here. */
++static WineWindow *d3dmetal_get_cocoa_window(HWND hwnd, BOOL require_on_screen)
++{
++    return macdrv_get_cocoa_window(hwnd, require_on_screen);
++}
++
++/* Registry, A names, through the Nt calls. */
++
++static HANDLE d3dmetal_open_root(HKEY hkey, BOOL *close)
++{
++    static const WCHAR machineW[] = {'\\','R','e','g','i','s','t','r','y','\\','M','a','c','h','i','n','e'};
++    static const WCHAR usersW[] = {'\\','R','e','g','i','s','t','r','y','\\','U','s','e','r'};
++    static const WCHAR classesW[] = {'\\','R','e','g','i','s','t','r','y','\\','M','a','c','h','i','n','e',
++                                     '\\','S','o','f','t','w','a','r','e','\\','C','l','a','s','s','e','s'};
++
++    *close = TRUE;
++    if (hkey == HKEY_LOCAL_MACHINE) return reg_open_key(NULL, machineW, sizeof(machineW));
++    if (hkey == HKEY_USERS) return reg_open_key(NULL, usersW, sizeof(usersW));
++    if (hkey == HKEY_CLASSES_ROOT) return reg_open_key(NULL, classesW, sizeof(classesW));
++    if (hkey == HKEY_CURRENT_USER) return open_hkcu_key("");
++    *close = FALSE;
++    return hkey;
++}
++
++static LSTATUS d3dmetal_open_or_create(HKEY hkey, const char *name, REGSAM access, BOOL create,
++                                       HKEY *ret, DWORD *disposition)
++{
++    WCHAR nameW[MAX_PATH];
++    UNICODE_STRING str;
++    OBJECT_ATTRIBUTES attr;
++    HANDLE root, key;
++    ULONG disp = 0;
++    NTSTATUS status;
++    BOOL close;
++
++    if (!ret) return ERROR_INVALID_PARAMETER;
++    if (name && strlen(name) >= ARRAY_SIZE(nameW)) return ERROR_INVALID_PARAMETER;
++    if (!(root = d3dmetal_open_root(hkey, &close))) return ERROR_INVALID_HANDLE;
++
++    str.Buffer = nameW;
++    str.Length = name ? (asciiz_to_unicode(nameW, name) - sizeof(WCHAR)) : 0;
++    str.MaximumLength = sizeof(nameW);
++    InitializeObjectAttributes(&attr, &str, OBJ_CASE_INSENSITIVE, root, NULL);
++    if (!access) access = create ? KEY_ALL_ACCESS : KEY_READ;
++    if (create) status = NtCreateKey(&key, access, &attr, 0, NULL, 0, &disp);
++    else status = NtOpenKeyEx(&key, access, &attr, 0);
++    if (create && status == STATUS_OBJECT_NAME_NOT_FOUND)
++    {
++        /* NtCreateKey makes no missing parents; reg_create_key walks the path. */
++        if ((key = reg_create_key(root, nameW, str.Length, 0, &disp))) status = STATUS_SUCCESS;
++    }
++    if (close) NtClose(root);
++    if (status) return RtlNtStatusToDosError(status);
++    *ret = key;
++    if (disposition) *disposition = disp;
++    return ERROR_SUCCESS;
++}
++
++static LSTATUS WINAPI d3dmetal_RegOpenKeyExA(HKEY hkey, LPCSTR name, DWORD options, REGSAM access, HKEY *ret)
++{
++    return d3dmetal_open_or_create(hkey, name, access, FALSE, ret, NULL);
++}
++
++static LSTATUS WINAPI d3dmetal_RegCreateKeyExA(HKEY hkey, LPCSTR name, DWORD reserved, LPSTR class,
++                                              DWORD options, REGSAM access, SECURITY_ATTRIBUTES *sa,
++                                              HKEY *ret, DWORD *disposition)
++{
++    return d3dmetal_open_or_create(hkey, name, access, TRUE, ret, disposition);
++}
++
++static LSTATUS WINAPI d3dmetal_RegCloseKey(HKEY hkey)
++{
++    if (!hkey) return ERROR_INVALID_HANDLE;
++    if ((ULONG_PTR)hkey >= 0x80000000) return ERROR_SUCCESS; /* predefined keys, sign-extended on 64 bit */
++    return RtlNtStatusToDosError(NtClose(hkey));
++}
++
++static BOOL d3dmetal_is_string(DWORD type)
++{
++    return type == REG_SZ || type == REG_EXPAND_SZ || type == REG_MULTI_SZ;
++}
++
++static LSTATUS WINAPI d3dmetal_RegQueryValueExA(HKEY hkey, LPCSTR name, DWORD *reserved, DWORD *type,
++                                               BYTE *data, DWORD *count)
++{
++    WCHAR nameW[MAX_PATH];
++    UNICODE_STRING str;
++    KEY_VALUE_PARTIAL_INFORMATION *info;
++    ULONG size = offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[0]) + 4096, len;
++    NTSTATUS status;
++    HANDLE key;
++    BOOL close;
++    LSTATUS ret;
++
++    if (name && strlen(name) >= ARRAY_SIZE(nameW)) return ERROR_INVALID_PARAMETER;
++    if (!(key = d3dmetal_open_root(hkey, &close))) return ERROR_INVALID_HANDLE;
++    str.Buffer = nameW;
++    str.Length = name ? (asciiz_to_unicode(nameW, name) - sizeof(WCHAR)) : 0;
++    str.MaximumLength = sizeof(nameW);
++
++    for (;;)
++    {
++        if (!(info = malloc(size))) { ret = ERROR_NOT_ENOUGH_MEMORY; goto done; }
++        status = NtQueryValueKey(key, &str, KeyValuePartialInformation, info, size, &len);
++        if (status != STATUS_BUFFER_OVERFLOW && status != STATUS_BUFFER_TOO_SMALL) break;
++        free(info);
++        size = len;
++    }
++    if (status) ret = RtlNtStatusToDosError(status);
++    else
++    {
++        DWORD need = info->DataLength;
++        char *conv = NULL;
++        const BYTE *src = info->Data;
++
++        if (d3dmetal_is_string(info->Type))
++        {
++            /* A strings, as RegQueryValueExA returns them. */
++            DWORD out = 0;
++            /* UTF-8 is what D3DMetal's A calls get on CrossOver's macOS code page. */
++            if ((conv = malloc(info->DataLength * 3 + 1)))
++                RtlUnicodeToUTF8N(conv, info->DataLength * 3, &out, (const WCHAR *)info->Data, info->DataLength);
++            need = out;
++            src = (const BYTE *)conv;
++        }
++        if (type) *type = info->Type;
++        ret = ERROR_SUCCESS;
++        if (count)
++        {
++            if (data && *count < need) ret = ERROR_MORE_DATA;
++            else if (data && src) memcpy(data, src, need);
++            *count = need;
++        }
++        free(conv);
++    }
++    free(info);
++done:
++    if (close) NtClose(key);
++    return ret;
++}
++
++static LSTATUS WINAPI d3dmetal_RegSetValueExA(HKEY hkey, LPCSTR name, DWORD reserved, DWORD type,
++                                             const BYTE *data, DWORD count)
++{
++    WCHAR nameW[MAX_PATH];
++    UNICODE_STRING str;
++    NTSTATUS status;
++    HANDLE key;
++    BOOL close;
++
++    if (name && strlen(name) >= ARRAY_SIZE(nameW)) return ERROR_INVALID_PARAMETER;
++    if (!(key = d3dmetal_open_root(hkey, &close))) return ERROR_INVALID_HANDLE;
++    str.Buffer = nameW;
++    str.Length = name ? (asciiz_to_unicode(nameW, name) - sizeof(WCHAR)) : 0;
++    str.MaximumLength = sizeof(nameW);
++
++    if (d3dmetal_is_string(type) && data)
++    {
++        WCHAR *dataW = malloc((count + 1) * sizeof(WCHAR));
++        DWORD lenW = 0;
++
++        if (!dataW) status = STATUS_NO_MEMORY;
++        else
++        {
++            RtlUTF8ToUnicodeN(dataW, count * sizeof(WCHAR), &lenW, (const char *)data, count);
++            status = NtSetValueKey(key, &str, 0, type, dataW, lenW);
++            free(dataW);
++        }
++    }
++    else status = NtSetValueKey(key, &str, 0, type, data, count);
++    if (close) NtClose(key);
++    return RtlNtStatusToDosError(status);
++}
++
++/* user32, as CrossOver's d3dmetal.c has them. */
++
++static BOOL WINAPI d3dmetal_EnumDisplayMonitors(HDC hdc, RECT *rect, MONITORENUMPROC proc, LPARAM lp)
++{
++    return NtUserEnumDisplayMonitors(hdc, rect, proc, lp);
++}
++
++static BOOL WINAPI d3dmetal_GetMonitorInfoA(HMONITOR monitor, MONITORINFO *info)
++{
++    MONITORINFOEXW miW;
++    MONITORINFOEXA *miA;
++    DWORD len = 0;
++    BOOL ret;
++
++    if (info->cbSize == sizeof(MONITORINFO)) return NtUserGetMonitorInfo(monitor, info);
++    if (info->cbSize != sizeof(MONITORINFOEXA)) return FALSE;
++
++    miW.cbSize = sizeof(miW);
++    if (!(ret = NtUserGetMonitorInfo(monitor, (MONITORINFO *)&miW))) return FALSE;
++    miA = (MONITORINFOEXA *)info;
++    miA->rcMonitor = miW.rcMonitor;
++    miA->rcWork = miW.rcWork;
++    miA->dwFlags = miW.dwFlags;
++    RtlUnicodeToUTF8N(miA->szDevice, sizeof(miA->szDevice) - 1, &len, miW.szDevice, wcslen(miW.szDevice) * sizeof(WCHAR));
++    miA->szDevice[len] = 0;
++    return ret;
++}
++
++static BOOL WINAPI d3dmetal_AdjustWindowRectEx(RECT *rect, DWORD style, BOOL menu, DWORD ex_style)
++{
++    return NtUserAdjustWindowRect(rect, style, menu, ex_style, NtUserGetSystemDpiForProcess(NULL));
++}
++
++static LONG_PTR WINAPI d3dmetal_GetWindowLongPtrW(HWND hwnd, int index)
++{
++    return NtUserGetWindowLongPtrW(hwnd, index);
++}
++
++static BOOL WINAPI d3dmetal_GetWindowRect(HWND hwnd, RECT *rect)
++{
++    return NtUserGetWindowRect(hwnd, rect, NtUserGetWinMonitorDpi(hwnd, MDT_DEFAULT));
++}
++
++static BOOL WINAPI d3dmetal_MoveWindow(HWND hwnd, int x, int y, int cx, int cy, BOOL repaint)
++{
++    return NtUserMoveWindow(hwnd, x, y, cx, cy, repaint);
++}
++
++static BOOL WINAPI d3dmetal_SetWindowPos(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags)
++{
++    return NtUserSetWindowPos(hwnd, after, x, y, cx, cy, flags);
++}
++
++static INT WINAPI d3dmetal_GetSystemMetrics(INT index)
++{
++    return NtUserGetSystemMetrics(index);
++}
++
++static LONG_PTR WINAPI d3dmetal_SetWindowLongPtrW(HWND hwnd, INT offset, LONG_PTR value)
++{
++    return NtUserSetWindowLongPtr(hwnd, offset, value, FALSE);
++}
++
+ struct macdrv_functions_t
+ {
+     void (*macdrv_init_display_devices)(BOOL);
+-    struct dxmt_win_data *(*get_win_data)(HWND hwnd);
+-    void (*release_win_data)(struct dxmt_win_data *data);
++    struct d3dmetal_win_data *(*get_win_data)(HWND hwnd);
++    void (*release_win_data)(struct d3dmetal_win_data *data);
+     WineWindow *(*macdrv_get_cocoa_window)(HWND hwnd, BOOL require_on_screen);
+     id_MTLDevice (*macdrv_create_metal_device)(void);
+     void (*macdrv_release_metal_device)(id_MTLDevice d);
+@@ -2329,18 +2603,53 @@ struct macdrv_functions_t
+     CAMetalLayer *(*macdrv_view_get_metal_layer)(WineMetalView *v);
+     void (*macdrv_view_release_metal_view)(WineMetalView *v);
+     void (*on_main_thread)(void *block);
++    LSTATUS (WINAPI *RegQueryValueExA)(HKEY, LPCSTR, DWORD *, DWORD *, BYTE *, DWORD *);
++    LSTATUS (WINAPI *RegSetValueExA)(HKEY, LPCSTR, DWORD, DWORD, const BYTE *, DWORD);
++    LSTATUS (WINAPI *RegOpenKeyExA)(HKEY, LPCSTR, DWORD, REGSAM, HKEY *);
++    LSTATUS (WINAPI *RegCreateKeyExA)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM, SECURITY_ATTRIBUTES *, HKEY *, DWORD *);
++    LSTATUS (WINAPI *RegCloseKey)(HKEY);
++    BOOL (WINAPI *EnumDisplayMonitors)(HDC, RECT *, MONITORENUMPROC, LPARAM);
++    BOOL (WINAPI *GetMonitorInfoA)(HMONITOR, MONITORINFO *);
++    BOOL (WINAPI *AdjustWindowRectEx)(RECT *, DWORD, BOOL, DWORD);
++    LONG_PTR (WINAPI *GetWindowLongPtrW)(HWND, int);
++    BOOL (WINAPI *GetWindowRect)(HWND, RECT *);
++    BOOL (WINAPI *MoveWindow)(HWND, int, int, int, int, BOOL);
++    BOOL (WINAPI *SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
++    INT (WINAPI *GetSystemMetrics)(INT);
++    LONG_PTR (WINAPI *SetWindowLongPtrW)(HWND, INT, LONG_PTR);
+ };
+ 
++C_ASSERT(sizeof(struct macdrv_functions_t) == 192);
++
+ __attribute__((visibility("default"))) struct macdrv_functions_t macdrv_functions =
+ {
+-    NULL,
+-    dxmt_get_win_data,
+-    dxmt_release_win_data,
+-    macdrv_get_cocoa_window,
++    d3dmetal_init_display_devices,
++    d3dmetal_get_win_data,
++    d3dmetal_release_win_data,
++    d3dmetal_get_cocoa_window,
+     macdrv_create_metal_device,
+     macdrv_release_metal_device,
+     macdrv_view_create_metal_view,
+     macdrv_view_get_metal_layer,
+     macdrv_view_release_metal_view,
+-    NULL,
++    macdrv_on_main_thread,
++    d3dmetal_RegQueryValueExA,
++    d3dmetal_RegSetValueExA,
++    d3dmetal_RegOpenKeyExA,
++    d3dmetal_RegCreateKeyExA,
++    d3dmetal_RegCloseKey,
++    d3dmetal_EnumDisplayMonitors,
++    d3dmetal_GetMonitorInfoA,
++    d3dmetal_AdjustWindowRectEx,
++    d3dmetal_GetWindowLongPtrW,
++    d3dmetal_GetWindowRect,
++    d3dmetal_MoveWindow,
++    d3dmetal_SetWindowPos,
++    d3dmetal_GetSystemMetrics,
++    d3dmetal_SetWindowLongPtrW,
+ };
++
++/* Tells this table from the ten entries of the engines before it, which export macdrv_functions too
++ * (renderers-arm64/d3dmetal-gptk/install-into-engine.sh looks for the symbol). */
++__attribute__((visibility("default"))) const unsigned int macdrv_functions_count =
++    sizeof(macdrv_functions) / sizeof(void *);
