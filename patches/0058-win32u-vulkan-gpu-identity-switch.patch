@@ -1,0 +1,213 @@
+win32u: HB_VK_VENDOR_ID, HB_VK_DEVICE_ID and HB_VK_DRIVER_VERSION change the GPU identity Vulkan reports for an Apple GPU.
+
+DOOM Eternal draws with Vulkan itself, which on a Mac goes through winevulkan and MoltenVK, and
+MoltenVK reports Apple's vendor ID 0x106b. Before its first frame the game checks who made the
+GPU and accepts NVIDIA, AMD and Intel only (the FEX wiki describes the same check on Linux). On
+Highball it stops there with "_gpu_validation.reason_vendor_not_recon" and "VENDOR: Unknown GPU
+vendor Apple M5 Pro" (highball#666, M5 Pro, macOS 27.3, engine r29).
+
+With HB_VK_VENDOR_ID in the game's environment an Apple GPU reports that vendor ID to the program
+instead. HB_VK_DEVICE_ID and HB_VK_DRIVER_VERSION do the same for the device ID and the raw
+driverVersion. Values are hexadecimal, "0x" optional, so 1002 and 0x1002 both mean AMD. Unset,
+empty or 0 changes nothing, a value that doesn't parse is ignored with an err: line, and a GPU
+whose real vendor isn't Apple is never touched. When one of them is set, each process prints one
+line saying what it reports.
+
+The change sits where the program reads the values, not in MoltenVK. MoltenVK chooses some of its
+own behaviour from the vendor ID (in MoltenVK 1.4.2 an AMD vendor ID turns placement heaps off,
+sets the subgroup sizes to 32 and 32 instead of 4 and 32, drops the cube gradient workaround and
+lowers the point size range to 64), and win32u's D3DKMT adapter list reads the host device
+directly, so both keep the real GPU. The device name, deviceUUID, deviceLUID and
+VkPhysicalDeviceDriverProperties (driverID MoltenVK) stay as they are.
+
+Every Vulkan call that returns VkPhysicalDeviceProperties goes through the new code, from 64-bit
+and from 32-bit (wow64) code. vkGetPhysicalDeviceProperties2 and vkGetPhysicalDeviceProperties2KHR
+already went through win32u (win32u_vkGetPhysicalDeviceProperties2*), and
+vkGetPhysicalDeviceProperties now does too. It joins USER_DRIVER_FUNCS in make_vulkan, so its unix
+thunks in vulkan_thunks.c (thunk64 and thunk32) call vk_funcs->p_vkGetPhysicalDeviceProperties,
+and struct vulkan_funcs gains the entry, with WINE_VULKAN_DRIVER_VERSION raised to 48, so
+win32u.so, winevulkan.so, opengl32.so and the display drivers must come from the same build. The
+PE side, loader_thunks.c, doesn't change. A DXVK dxgi.dll in the same process builds its adapter
+description from these calls, so its VendorId follows. Under DXMT, D3DMetal or wined3d on OpenGL,
+DXGI keeps what it reported before.
+
+Some places still show the real GPU. MoltenVK writes the header of vkGetPipelineCacheData's blob
+with its own vendor and device ID (MVKPipeline.mm, MVKPipelineCache::writeData), so a program that
+checks that header against the properties sees a mismatch and may throw its cache away at every
+start. D3DKMT keeps the real GPU, and so do the registry's display keys, which r35 fills from the
+Mac driver (PCI\VEN_106B&DEV_03EF on an M1 Pro, with DriverVersion 35.0.10.1000).
+
+Verified so far, on an M1 Pro with macOS 27.0: the patch applies to the CrossOver 26.3 tree with
+0001 to 0055 (patch -p1 --dry-run on a fresh copy), and after 0056 and 0057, written alongside
+it, which touch only ntdll. Running make_vulkan with Khronos vk.xml and video.xml 1.4.335 on the
+unpatched tree reproduces its generated files exactly, and on the patched tree it produces the
+same two thunk lines this patch carries and changes nothing else. win32u/vulkan.c and
+winevulkan/vulkan_thunks.c pass clang -fsyntax-only -Wall for x86_64 before and after it with no
+errors or warnings, using a stand-in config.h and headers made with widl rather than configure.
+The variable handling, copied unchanged from this patch, was compiled and run on the host: unset,
+empty, 0 and values that don't parse leave the vendor at 0x106b, 1002 and 0x1002 give 0x1002, a
+non-Apple vendor stays, and with 16 threads the notice prints once. On unpatched r35 a test
+program reads vendor 0x106b, device 0x1b000207, driverVersion 0x28a2, driverID 14 ("MoltenVK",
+"1.4.2"). On the CI build engine-wine-11.0-20261225T212637Z-intel-fixes-1225 (build-engine run 80, Wine from 0001 to 0058 with r35's other components, M1 Pro, macOS 27.0) the same program reads vendor 0x1002 through both calls with
+HB_VK_VENDOR_ID=0x1002, and 0x106b unset or with a value that does not parse, everything else
+unchanged. With the app's MoltenVK patch idtech-features as well (highball#985) and
+HB_MVK_IDTECH_FEATURES=1, tests/vulkan-gpu-identity/vkfeat.c reads vendor 0x1002, the four features
+and the extra subgroup stages, and vkCreateDevice succeeds with all four. DOOM Eternal has not been
+tried with it. The 32-bit path was not run.
+
+Public reports say the vendor is only the game's first check. voiatile got DOOM Eternal to its menu
+and an hour of play on an M4 Pro (CrossOver 26.3, a patched MoltenVK 1.4.3, MoltenVK issue 2830)
+by also reporting subgroup operations in vertex, geometry and tessellation evaluation shaders and
+the geometryShader, depthBounds, wideLines and shaderCullDistance features, which this patch
+doesn't do. That run kept MoltenVK's own device ID and driver version, as HB_VK_VENDOR_ID=0x1002
+alone does here, but it set the vendor inside MoltenVK before MoltenVK's feature setup, so
+MoltenVK also took its AMD paths listed above (MoltenVK's main branch, version 1.4.3, has the same
+ones) and the game would have read a minimum subgroup size of 32 and a point size range of 64.
+Here the game reads 4 and 511, so this is not the same configuration as that run.
+
+Upstream: not sent. Proton has a fixed form of the same idea (WINE_HIDE_NVIDIA_GPU and its siblings
+in fixup_device_id), keyed on the real vendor with built-in replacement IDs.
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 49eac27..81fdff1 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -1711,12 +1711,67 @@ static void fill_luid_property( VkPhysicalDeviceProperties2 *properties2 )
+            properties2->properties.deviceName, device_luid_valid, luid.HighPart, luid.LowPart );
+ }
+ 
++/* Highball: HB_VK_VENDOR_ID, HB_VK_DEVICE_ID and HB_VK_DRIVER_VERSION in a game's environment
++ * replace the vendor ID, device ID and driver version that an Apple GPU (vendor 0x106b) reports
++ * to the program, for games that refuse a GPU maker they don't know (DOOM Eternal, highball#666).
++ * Values are hexadecimal, "0x" optional. Unset, empty or 0 leaves that field as the driver
++ * reports it. Only what the program reads through vkGetPhysicalDeviceProperties and
++ * vkGetPhysicalDeviceProperties2 changes: MoltenVK, D3DKMT and the rest of win32u keep the real
++ * values, and the device name, UUIDs and VkPhysicalDeviceDriverProperties are left alone. */
++static UINT32 hb_vk_vendor_id, hb_vk_device_id, hb_vk_driver_version;
++
++static UINT32 hb_vk_env_hex( const char *name )
++{
++    const char *str = getenv( name );
++    unsigned long value;
++    char *end;
++
++    if (!str || !*str) return 0;
++    value = strtoul( str, &end, 16 );
++    if (*end || value > 0xffffffff)
++    {
++        ERR( "ignoring %s=%s, not a 32-bit hexadecimal value\n", name, debugstr_a(str) );
++        return 0;
++    }
++    return value;
++}
++
++static void hb_vk_identity_init( void )
++{
++    hb_vk_vendor_id = hb_vk_env_hex( "HB_VK_VENDOR_ID" );
++    hb_vk_device_id = hb_vk_env_hex( "HB_VK_DEVICE_ID" );
++    hb_vk_driver_version = hb_vk_env_hex( "HB_VK_DRIVER_VERSION" );
++    if (hb_vk_vendor_id || hb_vk_device_id || hb_vk_driver_version)
++        MESSAGE( "win32u: Vulkan reports Apple GPUs with vendor %#x, device %#x, driver version %#x (0 = unchanged)\n",
++                 hb_vk_vendor_id, hb_vk_device_id, hb_vk_driver_version );
++}
++
++static void hb_vk_override_identity( VkPhysicalDeviceProperties *properties )
++{
++    static pthread_once_t init_once = PTHREAD_ONCE_INIT;
++
++    pthread_once( &init_once, hb_vk_identity_init );
++    if (properties->vendorID != 0x106b /* Apple */) return;
++    if (hb_vk_vendor_id) properties->vendorID = hb_vk_vendor_id;
++    if (hb_vk_device_id) properties->deviceID = hb_vk_device_id;
++    if (hb_vk_driver_version) properties->driverVersion = hb_vk_driver_version;
++}
++
++static void win32u_vkGetPhysicalDeviceProperties( VkPhysicalDevice client_physical_device, VkPhysicalDeviceProperties *properties )
++{
++    struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
++
++    physical_device->instance->p_vkGetPhysicalDeviceProperties( physical_device->host.physical_device, properties );
++    hb_vk_override_identity( properties );
++}
++
+ static void win32u_vkGetPhysicalDeviceProperties2( VkPhysicalDevice client_physical_device, VkPhysicalDeviceProperties2 *properties2 )
+ {
+     struct vulkan_physical_device *physical_device = vulkan_physical_device_from_handle( client_physical_device );
+ 
+     physical_device->instance->p_vkGetPhysicalDeviceProperties2( physical_device->host.physical_device, properties2 );
+     fill_luid_property( properties2 );
++    hb_vk_override_identity( &properties2->properties );
+ }
+ 
+ static void win32u_vkGetPhysicalDeviceProperties2KHR( VkPhysicalDevice client_physical_device, VkPhysicalDeviceProperties2 *properties2 )
+@@ -1725,6 +1780,7 @@ static void win32u_vkGetPhysicalDeviceProperties2KHR( VkPhysicalDevice client_ph
+ 
+     physical_device->instance->p_vkGetPhysicalDeviceProperties2KHR( physical_device->host.physical_device, properties2 );
+     fill_luid_property( properties2 );
++    hb_vk_override_identity( &properties2->properties );
+ }
+ 
+ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormatsKHR( VkPhysicalDevice client_physical_device, VkSurfaceKHR client_surface,
+@@ -2876,6 +2932,7 @@ static struct vulkan_funcs vulkan_funcs =
+     .p_vkGetPhysicalDeviceImageFormatProperties2 = win32u_vkGetPhysicalDeviceImageFormatProperties2,
+     .p_vkGetPhysicalDeviceImageFormatProperties2KHR = win32u_vkGetPhysicalDeviceImageFormatProperties2KHR,
+     .p_vkGetPhysicalDevicePresentRectanglesKHR = win32u_vkGetPhysicalDevicePresentRectanglesKHR,
++    .p_vkGetPhysicalDeviceProperties = win32u_vkGetPhysicalDeviceProperties,
+     .p_vkGetPhysicalDeviceProperties2 = win32u_vkGetPhysicalDeviceProperties2,
+     .p_vkGetPhysicalDeviceProperties2KHR = win32u_vkGetPhysicalDeviceProperties2KHR,
+     .p_vkGetPhysicalDeviceSurfaceCapabilities2KHR = win32u_vkGetPhysicalDeviceSurfaceCapabilities2KHR,
+diff --git a/dlls/winevulkan/make_vulkan b/dlls/winevulkan/make_vulkan
+index 792f1d9..7426b68 100755
+--- a/dlls/winevulkan/make_vulkan
++++ b/dlls/winevulkan/make_vulkan
+@@ -221,6 +221,7 @@ USER_DRIVER_FUNCS = {
+     "vkGetPhysicalDeviceImageFormatProperties2",
+     "vkGetPhysicalDeviceImageFormatProperties2KHR",
+     "vkGetPhysicalDevicePresentRectanglesKHR",
++    "vkGetPhysicalDeviceProperties",
+     "vkGetPhysicalDeviceProperties2",
+     "vkGetPhysicalDeviceProperties2KHR",
+     "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
+diff --git a/dlls/winevulkan/vulkan_thunks.c b/dlls/winevulkan/vulkan_thunks.c
+index dc22cf5..d265b8a 100644
+--- a/dlls/winevulkan/vulkan_thunks.c
++++ b/dlls/winevulkan/vulkan_thunks.c
+@@ -58035,7 +58035,7 @@ static NTSTATUS thunk64_vkGetPhysicalDeviceProperties(void *args)
+ 
+     TRACE("%p, %p\n", params->physicalDevice, params->pProperties);
+ 
+-    vulkan_physical_device_from_handle(params->physicalDevice)->instance->p_vkGetPhysicalDeviceProperties(vulkan_physical_device_from_handle(params->physicalDevice)->host.physical_device, params->pProperties);
++    vk_funcs->p_vkGetPhysicalDeviceProperties(params->physicalDevice, params->pProperties);
+     return STATUS_SUCCESS;
+ }
+ #endif /* _WIN64 */
+@@ -58051,7 +58051,7 @@ static NTSTATUS thunk32_vkGetPhysicalDeviceProperties(void *args)
+ 
+     TRACE("%#x, %#x\n", params->physicalDevice, params->pProperties);
+ 
+-    vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->instance->p_vkGetPhysicalDeviceProperties(vulkan_physical_device_from_handle((VkPhysicalDevice)UlongToPtr(params->physicalDevice))->host.physical_device, &pProperties_host);
++    vk_funcs->p_vkGetPhysicalDeviceProperties((VkPhysicalDevice)UlongToPtr(params->physicalDevice), &pProperties_host);
+     convert_VkPhysicalDeviceProperties_host_to_win32(&pProperties_host, (VkPhysicalDeviceProperties32 *)UlongToPtr(params->pProperties));
+     return STATUS_SUCCESS;
+ }
+diff --git a/include/wine/vulkan_driver.h b/include/wine/vulkan_driver.h
+index d2e2db3..333271a 100644
+--- a/include/wine/vulkan_driver.h
++++ b/include/wine/vulkan_driver.h
+@@ -89,7 +89,7 @@ struct VkDevice_T
+ #include "wine/list.h"
+ 
+ /* Wine internal vulkan driver version, needs to be bumped upon vulkan_funcs changes. */
+-#define WINE_VULKAN_DRIVER_VERSION 47
++#define WINE_VULKAN_DRIVER_VERSION 48
+ 
+ struct vulkan_object
+ {
+@@ -333,6 +333,7 @@ struct vulkan_funcs
+     PFN_vkGetPhysicalDeviceImageFormatProperties2 p_vkGetPhysicalDeviceImageFormatProperties2;
+     PFN_vkGetPhysicalDeviceImageFormatProperties2KHR p_vkGetPhysicalDeviceImageFormatProperties2KHR;
+     PFN_vkGetPhysicalDevicePresentRectanglesKHR p_vkGetPhysicalDevicePresentRectanglesKHR;
++    PFN_vkGetPhysicalDeviceProperties p_vkGetPhysicalDeviceProperties;
+     PFN_vkGetPhysicalDeviceProperties2 p_vkGetPhysicalDeviceProperties2;
+     PFN_vkGetPhysicalDeviceProperties2KHR p_vkGetPhysicalDeviceProperties2KHR;
+     PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR p_vkGetPhysicalDeviceSurfaceCapabilities2KHR;
