@@ -1,0 +1,365 @@
+dwmapi, winemac: opt-in, windows that ask for blur-behind keep their transparency (no black margin on GRYPHLINK).
+
+GRYPHLINK, Endfield's launcher, is a rounded Qt window inside a transparent margin and calls
+DwmEnableBlurBehindWindow; on Windows DWM composites that alpha, on the Mac it showed as a black
+frame. dwmapi marks such windows with a property and pokes the driver; winemac keeps per-pixel
+alpha for those windows only (across SetLayeredWindowAttributes), makes their Metal view and layer
+non-opaque, and stops the window surface drawing behind the Metal view. No program names are
+checked. Declarations sit next to Highball's 0007 CALayerHost methods in cocoa_window.m.
+
+Opt-in: dwmapi marks windows only with HB_BLUR_BEHIND_ALPHA=1, which Endfield's recipe would set,
+so nothing changes for any other program. Two known limits keep it opt-in (review on PR #75).
+updateLayer drops the whole window surface whenever such a window composites alpha and holds a
+Metal view, so GDI drawing around a D3D child is lost. needsTransparency doesn't look at
+compositesAlpha and keeps per-pixel alpha only for layered windows, so a non-layered blur-behind
+window shows grey where it was black, and turns see-through after a hide and show. GRYPHLINK's
+shape, one layered window with one swapchain over all of it, works. The SetWindowPos dwmapi sends
+is asynchronous, and DwmEnableBlurBehindWindow still returns E_NOTIMPL, as GRYPHLINK saw it.
+
+From: Endfield_FineWine, stoicswe/Endfield_FineWine at f8f7f23b (patches/x64)/stage1-macos/0009, 0010.
+Upstream: not sent; dw-proton fixes the same symptom in winex11.
+Verified: Arknights: Endfield on 2026-12-12 with the earlier form of PR #64 (M5 Pro, macOS 27.2,
+Highball 0.10.31, DXMT, msync); it played online. This form on 2026-12-26, same Mac, with the
+modules 0048 to 0054 change built over main 0ec3491 (0055 to 0057 included) and laid over r37,
+HB_INT3_KI_DISPATCHERS=1 and HB_BLUR_BEHIND_ALPHA=1: GRYPHLINK started through Epic (Games.exe,
+GamesPerf.exe, QtWebEngineProcess.exe); its window frame was not looked at. Not yet played online
+in this form.
+
+diff --git a/dlls/dwmapi/dwmapi_main.c b/dlls/dwmapi/dwmapi_main.c
+index 4b881b4..9201747 100644
+--- a/dlls/dwmapi/dwmapi_main.c
++++ b/dlls/dwmapi/dwmapi_main.c
+@@ -157,6 +157,21 @@ HRESULT WINAPI DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x2D *pTr
+     return E_NOTIMPL;
+ }
+ 
++static BOOL blur_behind_alpha_enabled(void)
++{
++    static LONG cache = -1;
++    WCHAR value[2];
++    LONG ret = cache;
++
++    if (ret == -1)
++    {
++        ret = GetEnvironmentVariableW( L"HB_BLUR_BEHIND_ALPHA", value, ARRAY_SIZE(value) ) == 1 &&
++              value[0] == '1';
++        cache = ret;
++    }
++    return ret;
++}
++
+ /**********************************************************************
+  *           DwmEnableBlurBehindWindow         (DWMAPI.@)
+  */
+@@ -164,6 +179,20 @@ HRESULT WINAPI DwmEnableBlurBehindWindow(HWND hWnd, const DWM_BLURBEHIND *pBlurB
+ {
+     FIXME("%p %p\n", hWnd, pBlurBuf);
+ 
++    /* HACK, opt-in with HB_BLUR_BEHIND_ALPHA=1 from a game's recipe: there is no DWM to
++     * composite the window's alpha.  Mark the window, so the Mac driver can have the window
++     * server do it, and let the driver know through a no-op SetWindowPos() that doesn't wait
++     * on the window's thread.  The call still fails as before, which is what the launchers
++     * this was checked with saw. */
++    if (blur_behind_alpha_enabled() && pBlurBuf && (pBlurBuf->dwFlags & DWM_BB_ENABLE) &&
++        !GetPropW(hWnd, L"__wine_dwm_blur_behind") != !pBlurBuf->fEnable)
++    {
++        if (pBlurBuf->fEnable) SetPropW(hWnd, L"__wine_dwm_blur_behind", ULongToHandle(1));
++        else RemovePropW(hWnd, L"__wine_dwm_blur_behind");
++        SetWindowPos(hWnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
++                     SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
++    }
++
+     return E_NOTIMPL;
+ }
+ 
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index b913434..40ef907 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -377,6 +377,7 @@ @interface WineMetalView : WineBaseView
+ }
+ 
+     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device;
++    - (void) updateCompositesAlpha;
+ 
+ @end
+ 
+@@ -418,6 +419,8 @@ - (void) addCALayerHostViewWithContextId:(CAContextID)contextId frame:(CGRect)fr
+     - (void) updateCALayerHostFrame:(CAContextID)contextId frame:(CGRect)frame;
+     - (void) setCALayerHostZPosition:(CAContextID)contextId zPosition:(double)zpos;
+     - (void) removeCALayerHostView:(CAContextID)contextId;
++    - (BOOL) hasMetalDescendant;
++    - (void) updateCompositesAlpha;
+ 
+ @end
+ 
+@@ -440,6 +443,7 @@ @interface WineWindow ()
+ @property (readonly, nonatomic) BOOL needsTransparency;
+ 
+ @property (nonatomic) BOOL usePerPixelAlpha;
++@property (nonatomic) BOOL compositesAlpha;
+ 
+ @property (assign, nonatomic) void* himc;
+ @property (nonatomic) BOOL commandDone;
+@@ -586,6 +590,14 @@ - (void) updateLayer
+         if (window.closing)
+             return;
+ 
++        /* The window surface sits behind the Metal view and has no alpha, so it
++         * would show through wherever the swapchain is transparent. */
++        if (window.compositesAlpha && [self hasMetalDescendant])
++        {
++            layer.contents = nil;
++            return;
++        }
++
+         imageRect = layer.bounds;
+         imageRect.origin.x *= layer.contentsScale;
+         imageRect.origin.y *= layer.contentsScale;
+@@ -733,6 +745,29 @@ - (void) invalidateHasGLDescendant
+         }
+     }
+ 
++    - (BOOL) hasMetalDescendant
++    {
++        if (_metalView)
++            return YES;
++        for (WineContentView* view in [self subviews])
++        {
++            if ([view isKindOfClass:[WineContentView class]] && [view hasMetalDescendant])
++                return YES;
++        }
++        return NO;
++    }
++
++    - (void) updateCompositesAlpha
++    {
++        [_metalView updateCompositesAlpha];
++        for (WineContentView* view in [self subviews])
++        {
++            if ([view isKindOfClass:[WineContentView class]])
++                [view updateCompositesAlpha];
++        }
++        [self setNeedsDisplay:YES];
++    }
++
+     - (void) wine_getBackingSize:(int*)outBackingSize
+     {
+         @synchronized(self) {
+@@ -755,6 +790,11 @@ - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device
+         [self setAutoresizesSubviews:YES];
+         [self addSubview:view positioned:NSWindowBelow relativeTo:nil];
+         _metalView = view;
++        if (((WineWindow*)self.window).compositesAlpha)
++        {
++            [view updateCompositesAlpha];
++            [[self.window contentView] setNeedsDisplay:YES];
++        }
+ 
+         [(WineWindow*)self.window windowDidDrawContent];
+ 
+@@ -1146,7 +1186,17 @@ - (CALayer*) makeBackingLayer
+ 
+     - (BOOL) isOpaque
+     {
+-        return YES;
++        return !((WineWindow*)self.window).compositesAlpha;
++    }
++
++    - (void) updateCompositesAlpha
++    {
++        BOOL compositesAlpha = ((WineWindow*)self.window).compositesAlpha;
++        WineMetalLayer* layer = (WineMetalLayer*)self.layer;
++
++        layer.compositesAlpha = compositesAlpha;
++        layer.backgroundColor = CGColorGetConstantColor(compositesAlpha ? kCGColorClear : kCGColorBlack);
++        layer.opaque = !compositesAlpha;
+     }
+ 
+ @end
+@@ -1159,7 +1209,7 @@ @implementation WineWindow
+     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
+     @synthesize drawnSinceShown;
+     @synthesize shapeChangedSinceLastDraw;
+-    @synthesize usePerPixelAlpha;
++    @synthesize usePerPixelAlpha, compositesAlpha;
+     @synthesize himc, commandDone;
+     @synthesize contentViewMaskLayer;
+ 
+@@ -3963,6 +4013,25 @@ void macdrv_window_use_per_pixel_alpha(macdrv_window w, bool use_per_pixel_alpha
+ }
+ }
+ 
++/***********************************************************************
++ *              macdrv_window_composite_alpha
++ *
++ * Make the window's Metal views non-opaque, so the window server composites
++ * their alpha as DWM would have.
++ */
++void macdrv_window_composite_alpha(macdrv_window w, bool composite_alpha)
++{
++@autoreleasepool
++{
++    WineWindow* window = (WineWindow*)w;
++
++    OnMainThread(^{
++        window.compositesAlpha = composite_alpha;
++        [(WineContentView*)window.contentView updateCompositesAlpha];
++    });
++}
++}
++
+ /***********************************************************************
+  *              macdrv_set_window_mask
+  */
+diff --git a/dlls/winemac.drv/d3dmetal_objc.h b/dlls/winemac.drv/d3dmetal_objc.h
+index fee17b6..95838b2 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.h
++++ b/dlls/winemac.drv/d3dmetal_objc.h
+@@ -24,6 +24,9 @@
+ 
+ @interface WineMetalLayer : CAMetalLayer
+ 
++/* Set on the main thread; read on whichever thread D3DMetal calls setOpaque: from. */
++@property (atomic) BOOL compositesAlpha;
++
+ @end
+ 
+ #endif
+diff --git a/dlls/winemac.drv/d3dmetal_objc.m b/dlls/winemac.drv/d3dmetal_objc.m
+index 9b4a054..ad6caca 100644
+--- a/dlls/winemac.drv/d3dmetal_objc.m
++++ b/dlls/winemac.drv/d3dmetal_objc.m
+@@ -37,6 +37,12 @@
+ 
+ @implementation WineMetalLayer
+ 
++    /* D3DMetal can't know that DWM would have composited this swapchain's alpha. */
++    - (void) setOpaque:(BOOL)opaque
++    {
++        [super setOpaque:opaque && !self.compositesAlpha];
++    }
++
+     /* Extend [CAMetalLayer nextDrawable] so client_surface_present() can be
+      * called for the corresponding client_surface.
+      */
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index d7e3bd2..8078b43 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -198,6 +198,7 @@ extern BOOL macdrv_SystemParametersInfo(UINT action, UINT int_param, void *ptr_p
+     unsigned int        layered : 1;            /* is window layered and with valid attributes? */
+     unsigned int        ulw_layered : 1;        /* has UpdateLayeredWindow() been called for window? */
+     unsigned int        per_pixel_alpha : 1;    /* is window using per-pixel alpha? */
++    unsigned int        composite_alpha : 1;    /* does the window server composite its Metal alpha? */
+     unsigned int        minimized : 1;          /* is window minimized? */
+     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
+     unsigned int        remote_swapchain : 1;   /* Highball: renders into a layer hosted by the root's owner (another process) */
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 90a29c1..61667d3 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -549,6 +549,7 @@ extern void macdrv_order_cocoa_window(macdrv_window w, macdrv_window prev,
+ extern void macdrv_set_window_shape(macdrv_window w, const CGRect *rects, int count);
+ extern void macdrv_set_window_alpha(macdrv_window w, CGFloat alpha);
+ extern void macdrv_window_use_per_pixel_alpha(macdrv_window w, bool use_per_pixel_alpha);
++extern void macdrv_window_composite_alpha(macdrv_window w, bool composite_alpha);
+ extern void macdrv_set_window_mask(macdrv_window w, CGRect rect);
+ extern void macdrv_give_cocoa_window_focus(macdrv_window w, bool activate);
+ extern void macdrv_set_window_min_max_sizes(macdrv_window w, CGSize min_size, CGSize max_size);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 6266ae4..a8acea4 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -374,6 +374,54 @@ static void sync_window_opacity(struct macdrv_win_data *data, BYTE alpha,
+ }
+ 
+ 
++/***********************************************************************
++ *              window_composites_alpha
++ *
++ * HACK: Wine has no DWM to composite the alpha of a window that asked it to
++ * blur behind the window, as the GRYPHLINK launcher's rounded Qt window does.
++ * dwmapi marks those windows, and the window server composites them instead.
++ */
++static BOOL window_composites_alpha(HWND hwnd)
++{
++    return NtUserGetProp(hwnd, u"__wine_dwm_blur_behind") != NULL;
++}
++
++
++/***********************************************************************
++ *              window_keeps_per_pixel_alpha
++ *
++ * SetLayeredWindowAttributes() normally drops per-pixel alpha.  The GRYPHLINK
++ * launcher fades itself in with it, while relying on DWM to honor the alpha
++ * in its swapchain.
++ */
++static BOOL window_keeps_per_pixel_alpha(HWND hwnd)
++{
++    return window_composites_alpha(hwnd) && (NtUserGetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED);
++}
++
++
++/***********************************************************************
++ *              sync_window_composite_alpha
++ */
++static void sync_window_composite_alpha(struct macdrv_win_data *data)
++{
++    BOOL composite_alpha = window_composites_alpha(data->hwnd);
++    COLORREF key;
++    BYTE alpha;
++    DWORD flags;
++
++    if (!data->composite_alpha == !composite_alpha) return;
++
++    TRACE("setting window %p/%p composite-alpha to %d\n", data->hwnd, data->cocoa_window, composite_alpha);
++    macdrv_window_composite_alpha(data->cocoa_window, composite_alpha);
++    data->composite_alpha = composite_alpha;
++
++    /* A SetLayeredWindowAttributes() call before the blur request dropped per-pixel alpha. */
++    if (!data->ulw_layered && NtUserGetLayeredWindowAttributes(data->hwnd, &key, &alpha, &flags))
++        sync_window_opacity(data, alpha, window_keeps_per_pixel_alpha(data->hwnd), flags);
++}
++
++
+ /***********************************************************************
+  *              sync_window_min_max_info
+  */
+@@ -550,6 +598,7 @@ static void create_cocoa_window(struct macdrv_win_data *data)
+ 
+     data->cocoa_window = macdrv_create_cocoa_window(&wf, frame, data->hwnd, thread_data->queue);
+     if (!data->cocoa_window) goto done;
++    data->composite_alpha = FALSE;
+ 
+     set_cocoa_window_properties(data);
+ 
+@@ -562,7 +611,8 @@ static void create_cocoa_window(struct macdrv_win_data *data)
+ 
+     /* set the window opacity */
+     if (!NtUserGetLayeredWindowAttributes(data->hwnd, &key, &alpha, &layered_flags)) layered_flags = 0;
+-    sync_window_opacity(data, alpha, FALSE, layered_flags);
++    sync_window_opacity(data, alpha, window_keeps_per_pixel_alpha(data->hwnd), layered_flags);
++    sync_window_composite_alpha(data);
+ 
+ done:
+     if (win_rgn) NtGdiDeleteObjectApp(win_rgn);
+@@ -1457,7 +1507,7 @@ void macdrv_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWOR
+         data->ulw_layered = FALSE;
+         if (data->cocoa_window)
+         {
+-            sync_window_opacity(data, alpha, FALSE, flags);
++            sync_window_opacity(data, alpha, window_keeps_per_pixel_alpha(hwnd), flags);
+             /* since layered attributes are now set, can now show the window */
+             if ((NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE) && !data->on_screen)
+                 show_window(data);
+@@ -2140,6 +2190,9 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+         return;
+     }
+ 
++    /* dwmapi requests this with a no-op SetWindowPos() when a blur request changes. */
++    sync_window_composite_alpha(data);
++
+     if (data->on_screen)
+     {
+         if ((swp_flags & SWP_HIDEWINDOW) && !(new_style & WS_VISIBLE))
